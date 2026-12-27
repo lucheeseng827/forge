@@ -15,7 +15,7 @@ Two shapes, independently toggleable:
 
 ```sh
 # from the OCI registry (no checkout needed):
-helm install forge oci://registry-1.docker.io/mancube/forge-chart --version 0.3.0 \
+helm install forge oci://registry-1.docker.io/mancube/forge-chart --version 0.4.0 \
   --set 'serveBatch.workers={http://vllm-0.engines.svc:8000}' \
   --set 'serveBatch.apiKey=<key>'
 
@@ -28,7 +28,7 @@ helm install forge deploy/helm/forge \
 
 The default image is the official multi-arch `docker.io/mancube/forge`
 (linux/amd64 + linux/arm64, ~5 MB, FROM scratch). Building your own instead:
-`docker build -t <registry>/forge:v0.3.0 .` from the repo root, push it, and
+`docker build -t <registry>/forge:v0.4.0 .` from the repo root, push it, and
 set `image.repository` (and `image.tag` if yours differs).
 
 Then any OpenAI SDK pointed at `http://<service>:8080/v1` runs its batch flow
@@ -54,7 +54,10 @@ eviction or node loss continue from the checkpoint instead of starting over.
 ## Notes
 
 - **`serveBatch.concurrency` must match each engine's own knob** (vLLM
-  `--max-num-seqs` etc.) — it is the AIMD ceiling, not a wish.
+  `--max-num-seqs` etc.) — it is the AIMD ceiling, not a wish. Or set it to `auto` and
+  forge finds it. To share the engines with interactive traffic, add
+  `serveBatch.extraArgs={--yield}`. Both are new in v0.4.0 and have only been run
+  against a simulated engine, so try them on one first.
 - Resources: the measured coordinator footprint is ~10 MB RSS and <1% of one
   core while saturating a multi-node fleet (see [BENCHMARKS.md](../../../BENCHMARKS.md)),
   so the default requests are tiny and honest.

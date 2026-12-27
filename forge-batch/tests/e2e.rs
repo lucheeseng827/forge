@@ -385,6 +385,148 @@ async fn shutdown_joins_a_still_running_batch_supervisor() {
 }
 
 #[tokio::test]
+async fn a_running_batch_says_when_it_will_finish_and_that_it_will_be_late() {
+    let dir = tmp_dir("projection");
+    let server = serve_batch(slow_config(dir.clone())).expect("serve");
+    let base = server.base_url();
+    let client = reqwest::Client::new();
+    let get = |path: String| {
+        let sent = client.get(format!("{base}{path}")).send();
+        async move { sent.await.unwrap().text().await.unwrap() }
+    };
+
+    // 1000 items of 200 ms, one at a time: over three minutes, in a one-minute window.
+    let body: Vec<String> = (0..1000).map(|i| input_line(&format!("r{i}"))).collect();
+    let file: Value = client
+        .post(format!("{base}/v1/files"))
+        .body(body.join("\n"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let created: Value = client
+        .post(format!("{base}/v1/batches"))
+        .json(&serde_json::json!({
+            "input_file_id": file["id"], "endpoint": "/v1/chat/completions",
+            "completion_window": "1m",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Every time is in seconds, as an OpenAI client reads it.
+    let now = forge_core::now_ms() / 1000;
+    for at in [
+        &file["created_at"],
+        &created["created_at"],
+        &created["in_progress_at"],
+    ] {
+        let at = at.as_i64().unwrap();
+        assert!((now - 30..=now).contains(&at), "{at} against {now}");
+    }
+    let expires_at = created["created_at"].as_i64().unwrap() + 60;
+    assert_eq!(created["expires_at"], expires_at);
+    let unknown = serde_json::json!({
+        "requests_per_sec": null, "finishes_at": null, "misses_window": null,
+    });
+    assert_eq!(created["projection"], unknown);
+
+    let id = created["id"].as_str().unwrap().to_string();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let projection = loop {
+        let b: Value = serde_json::from_str(&get(format!("/v1/batches/{id}")).await).unwrap();
+        assert_eq!(b["status"], "in_progress");
+        if !b["projection"]["finishes_at"].is_null() {
+            break b["projection"].clone();
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no projection: {b}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    // At most 5 a second, and less on a busy machine.
+    let speed = projection["requests_per_sec"].as_f64().unwrap();
+    assert!(speed > 0.0 && speed <= 5.5, "{speed}");
+    assert!(projection["finishes_at"].as_i64().unwrap() > expires_at);
+    assert_eq!(projection["misses_window"], true);
+    let metrics = get("/metrics".into()).await;
+    assert!(metrics.contains("\nforge_batches_late 1\n"), "{metrics}");
+
+    let cancelled: Value = client
+        .post(format!("{base}/v1/batches/{id}/cancel"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cancelled["projection"].is_null(), "{cancelled}");
+    assert_eq!(cancelled["expires_at"], expires_at);
+
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Times are served in whole seconds, and a script creates many files and batches in one.
+#[tokio::test]
+async fn lists_are_newest_first_within_a_second_too() {
+    let dir = tmp_dir("same-second");
+    let server = serve_batch(config(dir.clone(), None)).expect("serve");
+    let base = server.base_url();
+    let client = reqwest::Client::new();
+    let (mut files, mut batches) = (Vec::new(), Vec::new());
+    for i in 0..8 {
+        let file: Value = client
+            .post(format!("{base}/v1/files"))
+            .body(input_line(&format!("r{i}")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let batch: Value = client
+            .post(format!("{base}/v1/batches"))
+            .json(&serde_json::json!({
+                "input_file_id": file["id"], "endpoint": "/v1/chat/completions"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        files.insert(0, file["id"].clone());
+        batches.insert(0, batch["id"].clone());
+        // Apart on disk, where the time is in milliseconds.
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    for (path, newest_first) in [("files?purpose=batch", files), ("batches", batches)] {
+        let list: Value = client
+            .get(format!("{base}/v1/{path}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ids: Vec<Value> = (list["data"].as_array().unwrap().iter())
+            .map(|o| o["id"].clone())
+            .collect();
+        assert_eq!(ids, newest_first, "{path}");
+    }
+    tokio::task::spawn_blocking(move || server.shutdown())
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn cancel_returns_live_counts_not_a_hardcoded_zero() {
     let dir = tmp_dir("cancel");
     let server = serve_batch(config(dir.clone(), None)).expect("serve");

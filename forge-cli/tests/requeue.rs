@@ -27,13 +27,17 @@ use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+/// Path to the `forge` binary under test, as cargo built it for this integration test.
+///
+/// The macro cargo provides for exactly this. This file used to walk `current_exe()`
+/// and guess — pop the test binary's name, pop `deps` if that is where it sat, and
+/// hope `forge` is the sibling — which is only true of one target layout. It broke the
+/// moment the toolchain stopped using that one: every test here failed with
+/// `running forge: NotFound`, while the files that already used the macro passed on
+/// the same runner. `exit_codes.rs` had been converted for this reason; this was the
+/// last file left guessing.
 fn forge_bin() -> PathBuf {
-    let mut p = std::env::current_exe().expect("current exe");
-    p.pop();
-    if p.ends_with("deps") {
-        p.pop();
-    }
-    p.join("forge")
+    PathBuf::from(env!("CARGO_BIN_EXE_forge"))
 }
 
 fn tmp(name: &str) -> PathBuf {

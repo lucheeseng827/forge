@@ -22,7 +22,9 @@ forge run --input prompts.jsonl --workers http://gpu1:8000,http://gpu2:8000 \
   --out results.jsonl --checkpoint .forge/state.db
 ```
 
-Tagged releases are built and published as static binaries by CI.
+Tagged releases are built and published as static binaries by CI: `forge`, and
+`forge-agent` for the optional topology below. Both are in the container image too
+(`--entrypoint /forge-agent`).
 
 **Kubernetes:** [`deploy/helm/forge`](../deploy/helm/forge/README.md) runs the
 coordinator in-cluster — `serve-batch` as a Deployment (data-dir PVC, health
@@ -51,7 +53,7 @@ artifacts (formats in [CONFIG.md §state](./CONFIG.md#state--data-formats)):
 | what | where | why it matters |
 |---|---|---|
 | Lease queue + job metadata | `--checkpoint` (SQLite WAL: `state.db` + `state.db-wal` + `state.db-shm`) | item states (`Pending/Leased/Done/DeadLetter`), attempts, the recorded output path `resume` uses |
-| Results + dead-letters | `<out>`, `<out>.dead.jsonl` | the emitted-id set that makes resume idempotent is **rebuilt by scanning these files** — losing them and resuming would re-run finished items |
+| Results + dead-letters | `<out>`, `<out>.dead.jsonl` | the run's only copy of its output, and the emitted-id set that keeps a re-emit idempotent is **rebuilt by scanning these files**. This is the one loss `resume` cannot repair: a row already `Done` in the checkpoint is never leased again, so resume does **not** regenerate the missing result — it reports the job complete with the output gone. Restore from backup; failing that, the only way back is to feed those `custom_id`s in as a fresh input and pay for them again. Losing the *checkpoint* instead **is** recoverable: `forge rebuild` reconstructs it from these (see below) |
 | Reject sidecar | `<out>.reject.jsonl` (`<checkpoint>.reject.jsonl` when `--out` is an object-store URL) | malformed input lines preserved for repair (not needed for resume) |
 
 Backup procedure (crash-consistent):
@@ -73,6 +75,63 @@ for ids the results file no longer holds; if you must, run `forge verify` and
 
 With the `object_store` backend, results live in the bucket and the `_manifest/`
 prefix replaces the file scan; the checkpoint DB is then the only local state.
+
+### The checkpoint is gone but the results are not
+
+The expensive case, and the one with no backup to restore: the spot box's root disk,
+a deleted PVC, a `--checkpoint` that was under `/tmp`. The checkpoint is the only
+record of *which* items finished, so a plain re-run re-runs everything — and worse
+than slowly, because the emitted-id dedup that makes resume safe drops every re-run
+result at the door. The whole GPU bill, paid twice, for a results file that does not
+change.
+
+Rebuild it from the results instead:
+
+```sh
+# Read-only on the results; contacts no worker and issues no inference.
+forge rebuild --input prompts.jsonl --out results.jsonl --checkpoint .forge/new.db --json
+# → {"hydrated":8000000,"recovered_done":7994000,"recovered_dead":1200,"pending":4800,…}
+forge resume  --checkpoint .forge/new.db --workers http://gpu1:8000   # runs the 4800
+```
+
+Read the report before resuming:
+
+- **`not_in_input` > 0** — the store holds results whose `custom_id` the input does
+  not. No row was invented for them. Almost always the wrong input file, or two jobs
+  sharing one result prefix; fix that before paying for the resume.
+- **`store_records_unreadable` > 0** — a torn line (a SIGKILL mid-write leaves one) or
+  a stray object. Those items stay pending and re-run, which is the safe side. Over
+  **object-store** results this counts unexpected *keys* and **zero-byte** result
+  objects (the listing carries each size); bodies are never fetched, so a non-empty
+  but malformed result object under a well-formed key is not detected (see
+  [CONFIG.md](./CONFIG.md#forge-rebuild)). If the count is non-zero and no stray key
+  turns up, look for an empty `done/` or `dead/` object.
+- **exit 2** is the expected outcome and means `resume`; exit 4 means everything is
+  terminal with some dead-lettered; exit 0 means the lost run had actually finished.
+  **exit 3** is every pre-write refusal — and a rebuild that recovered *nothing* is
+  one of them, because it is indistinguishable from a fresh run and would quietly
+  re-bill the lot.
+
+Three constraints worth knowing before you type the command:
+
+- The checkpoint path must be **free** — the rebuild never overwrites a checkpoint,
+  and exits 3 saying what the existing one holds. Move the stale file aside rather
+  than rebuilding over it.
+- The rebuild stages into **`<checkpoint>.rebuilding`** and publishes only when every
+  result page has settled, so an interrupted rebuild leaves no checkpoint rather than
+  a half-settled one — even one killed mid-publish, since the snapshot goes to a
+  temporary file and is linked into place only once complete. Any error cleans up;
+  a `kill -9` does not, and the next attempt then exits 3 until you delete
+  `<checkpoint>.rebuilding` and the other `.rebuilding*` files the refusal names —
+  a rebuild deletes only files it created, so it never clears them for you. That exclusive claim is also what stops two
+  rebuilds mixing rows into one checkpoint — so if you see that refusal, check nobody
+  else is mid-rebuild before deleting.
+- With an object-store `--out`, the new checkpoint's **file stem must match the
+  existing job prefix** (`results/<job>/`), because the job id is derived from it.
+  Rebuilding the run whose results are under `results/state/` means naming the file
+  `state.db`, in any directory. The rebuild refuses otherwise, before writing
+  anything, and names the file to use — getting this wrong would split the job across
+  two prefixes and leave `cost`/`verify`/`rebuild` refusing the output as ambiguous.
 
 ## Upgrade / rollback
 
@@ -107,6 +166,7 @@ What to alert on:
 |---|---|---|
 | `forge_items{state="pending"}` | not decreasing | throughput stalled — workers unready, AIMD floor, or engine wedged |
 | `forge_items{state="leased"}` | high and flat while pending > 0 | leases parked on dead workers; the reaper will reclaim them after the lease TTL (up to `--lease-max-secs`) |
+| `forge_eta_seconds` | past the time you need the job by | too slow for its deadline: add a worker, or look at `forge fleet` |
 | `forge_success_rate` | below your job's floor | failure mix shifting — check `forge_failures{reason=…}` |
 | `forge_failures{reason="rate_limited"}` | growing | engines saturated; AIMD is halving — consider more workers, not more concurrency |
 | `forge_failures{reason="validation"}` | growing | the model is producing structurally bad output under `--require` |
@@ -122,7 +182,7 @@ code is a minor change, changing an existing meaning is breaking.
 | Code | Meaning | What a pipeline should do |
 |---|---|---|
 | `0` | Complete. Every item terminal and successful. | Continue. |
-| `1` | Run-time failure (I/O, fleet, store). | Retry at your own risk; investigate. |
+| `1` | Run-time failure (I/O, fleet, store). | Investigate. If the whole fleet was lost mid-run, nothing is quarantined: bring a worker back and `forge resume`. |
 | `2` | **Incomplete** — items still pending or leased. | **`forge resume`.** This is expected to succeed and is cheap. |
 | `3` | **Usage** — bad config or bad input (including a missing input file). | **Never retry.** A human must change something; a retry burns the same GPU minutes to fail identically. |
 | `4` | Complete, but some items dead-lettered. | Treat as success; alert. `forge status --json` has the failure breakdown, and dead-letters are in `<out>.dead.jsonl`. |
@@ -292,7 +352,9 @@ drain/spot notices; `RUST_LOG=forge_core=debug` adds per-round lease/reap detail
   `forge-cli/tests/concurrency.rs`) and a 150-worker dispatch-assignment check
   (`forge-core/src/run.rs` tests).
 - Fleet throughput ceiling = Σ per-worker `--concurrency` (the AIMD ceilings). Set
-  each to the engine's own limit and let AIMD find the real value.
+  each to the engine's own limit, or let `--concurrency auto` find it.
+- To run a batch on GPUs that are also serving people, add `--yield`. What it can and
+  cannot see is in [CONFIG.md](./CONFIG.md#finding-an-engines-limit-and-sharing-it).
 - RAM is bounded by design: ingest streams, `verify` spills sorted runs
   (`--run-capacity` ids in RAM ≈ tens of MB at the default 1M), results are
   append-only. The emitted-id dedup set is the one O(items) structure (~ id bytes ×
@@ -315,12 +377,32 @@ drain/spot notices; `RUST_LOG=forge_core=debug` adds per-round lease/reap detail
 **`no worker became ready within 60s; check --workers / engine health`** — no
 worker answered `GET /health` with a 2xx inside `--ready-grace-secs`. Curl the URL
 yourself; remember vLLM needs minutes to load a big model — raise
-`--ready-grace-secs` for cold engines.
+`--ready-grace-secs` for cold engines. Mid-run it means every worker has been down that
+long. The items are all still pending; `forge resume` once one is back. A `serve-batch`
+server does not stop: a batch that has made progress stays `in_progress` and waits.
+
+**`worker is down; its items go back to the queue` in the log.** A worker refused,
+dropped or stopped answering, and its health check agreed. Nothing is lost: what it held
+goes to the other workers, and it is probed every `--probe-secs` and used again when it
+answers (`worker is up`). `forge status` counts the extra leases under `retried`.
+
+**A `--yield` run stays slow, with nobody else on the engine.** The log says
+`the engine has requests that are not forge's; giving way` and how many. Look for another
+forge process on that engine (two that yield give way to each other), a client that keeps
+requests open, or items that ask for beam search. If it says `cannot read the engine's
+queue`, the `--engine` hint is wrong or the engine hides its metrics: `forge fleet` shows
+which. `RUST_LOG=forge_worker=debug` prints each reading.
+
+**Items dead-lettered with `gave up after N lease(s), each on a worker that failed`.**
+Every worker given that item died under it. One item is probably crashing the engine
+(an out-of-memory prompt, say); a crash takes its in-flight neighbours along, so a few
+innocent items can carry the same reason. Find the culprit, then
+`forge requeue --reason "gave up after"` and `forge resume` for the rest.
 
 **Run finishes with `dead=N` — items in `<out>.dead.jsonl`.** Every dead-letter
 carries the classified reason in its `error.message`:
-- `retries exhausted … HTTP 500/timeout/connection` → engine-side instability. Fix
-  the cause, then put the failed items back on the **same** job:
+- `retries exhausted … HTTP 500/timeout/connection` → engine-side instability on a
+  worker that still passes its health check. Fix the cause, then put the failed items back on the **same** job:
 
   ```bash
   forge requeue --checkpoint state.db --out results.jsonl --reason 500 --dry-run

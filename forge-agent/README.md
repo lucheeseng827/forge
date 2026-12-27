@@ -21,7 +21,9 @@ re-queue. The agent is an optimization, never a scheduler — it has no task gra
   (client) + `http::serve_coordinator` (server).
 - **`run_agent`** — the loop: health-gate → `pull` a batch sized to engine
   concurrency → run-and-`post` concurrently (paced by the worker's own AIMD limiter)
-  → repeat. Configured by `AgentConfig`, reports `AgentStats`.
+  → repeat. Configured by `AgentConfig`, reports `AgentStats`. If the engine dies, the
+  agent stops pulling and posts nothing for the items it held: their leases expire and
+  another box gets them.
 - **`Drain`** — a one-way `Running → Draining` latch shared with the spot watcher;
   once flipped, the box never pulls a new lease again.
 - **`spot_drain` + `CloudSource`** — drive the `forge_spot` watcher for `aws` / `gcp`
@@ -32,7 +34,8 @@ re-queue. The agent is an optimization, never a scheduler — it has no task gra
 
 ## Quickstart
 
-The `forge-agent` binary has three subcommands:
+Download the static `forge-agent` from a release, or run it from the forge image with
+`--entrypoint /forge-agent`. It has three subcommands:
 
 ```sh
 # in-VM interruption detector — exit when a notice arms; hook your drain to the exit

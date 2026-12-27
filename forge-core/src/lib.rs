@@ -32,19 +32,20 @@ mod types;
 mod validate;
 
 pub use build::{identity as build_identity, init_logging, LogFormat};
-pub use cost::{compute_cost, CostInputs, CostReport, UsageTotals};
+pub use cost::{compute_cost, CostInputs, CostReport, UsageSplit, UsageTotals};
 pub use error::ForgeError;
 pub use failure::{classify_failure, FailureKind};
 pub use obs::{
     accept_request_id, current_request_id, internal_error_body, mint_request_id, scope_request_id,
 };
 pub use retry::RetryPolicy;
-pub use run::{runtime, BatchRun, RunConfig, MAX_BLOCKING_THREADS};
+pub use run::{runtime, BatchRun, RunConfig, MAX_BLOCKING_THREADS, PROGRESS_EVERY};
 pub use state::ItemState;
-pub use traits::{Queue, QueueCounts, ResultStore, Worker};
+pub use traits::{Queue, QueueCounts, ResultStore, TerminalReader, Worker};
 pub use types::{
     valid_item_url, EndpointKind, EngineHint, Item, ItemError, ItemResponse, ItemResult, Job,
-    JobStatus, JobTotals, Shard, TokenUsage, WorkerSpec, MAX_ITEM_URL_LEN,
+    JobStatus, JobTotals, Shard, TerminalBatch, TerminalRecord, TokenUsage, WorkerSpec,
+    MAX_ITEM_URL_LEN,
 };
 pub use validate::ResponseCheck;
 

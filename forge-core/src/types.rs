@@ -87,12 +87,12 @@ impl EngineHint {
     /// second-guessing it.
     ///
     /// - vLLM: `/metrics` (Prometheus text; gauge `vllm:num_requests_waiting`)
-    /// - SGLang: `/get_server_info` (JSON; `internal_states[*].num_waiting_reqs`)
+    /// - SGLang 0.5.8 and later: `/v1/loads` (JSON; `loads[*].num_waiting_reqs`)
     /// - llama.cpp: `/slots` (JSON array; count of `is_processing == true`)
     pub fn metrics_path(self) -> Option<&'static str> {
         match self {
             EngineHint::Vllm => Some("/metrics"),
-            EngineHint::Sglang => Some("/get_server_info"),
+            EngineHint::Sglang => Some("/v1/loads"),
             EngineHint::LlamaCpp => Some("/slots"),
             EngineHint::Router | EngineHint::OpenAiApi | EngineHint::AnthropicApi => None,
         }
@@ -223,7 +223,24 @@ pub struct WorkerSpec {
     /// `skip_serializing_if` so existing spec JSON stays byte-compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit_per_second: Option<u32>,
+    /// Find how many requests the engine runs at once instead of being told.
+    /// `concurrency_limit` is then only the most forge will try. Has no effect on an
+    /// engine with no queue to read ([`EngineHint::metrics_path`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_concurrency: bool,
+    /// Give way to traffic that is not forge's: while the engine has any, keep no more
+    /// than this many requests in it. `None` takes no notice of it. Has no effect on an
+    /// engine with no queue to read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yield_floor: Option<usize>,
+    /// The `priority` to put on each request to a vLLM engine (lower runs first, and a
+    /// request without one is 0). The engine has to be started with priority scheduling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_priority: Option<i32>,
 }
+
+/// The most requests [`WorkerSpec::auto_concurrency`] will put in one engine.
+const AUTO_CONCURRENCY_MAX: usize = 1024;
 
 impl WorkerSpec {
     /// A worker with sane defaults: `concurrency_limit = 256`, `engine_hint = vLLM`,
@@ -242,12 +259,36 @@ impl WorkerSpec {
             health_path: "/health".to_string(),
             ready: false,
             rate_limit_per_second: None,
+            auto_concurrency: false,
+            yield_floor: None,
+            engine_priority: None,
         }
     }
 
     /// Set the in-flight cap (= the engine's own concurrency knob).
     pub fn concurrency(mut self, limit: usize) -> Self {
         self.concurrency_limit = limit;
+        self.auto_concurrency = false;
+        self
+    }
+
+    /// Find the engine's cap from its own queue instead of setting one.
+    pub fn auto_concurrency(mut self) -> Self {
+        self.concurrency_limit = AUTO_CONCURRENCY_MAX;
+        self.auto_concurrency = true;
+        self
+    }
+
+    /// Keep no more than `floor` requests in the engine while it has traffic that is not
+    /// forge's.
+    pub fn yield_floor(mut self, floor: usize) -> Self {
+        self.yield_floor = Some(floor);
+        self
+    }
+
+    /// Put this `priority` on requests to a vLLM engine.
+    pub fn engine_priority(mut self, priority: i32) -> Self {
+        self.engine_priority = Some(priority);
         self
     }
 
@@ -299,7 +340,35 @@ impl WorkerSpec {
         } else {
             item_url
         };
-        Ok(format!("{}{}", self.base_url.trim_end_matches('/'), path))
+        Ok(if path.starts_with("/v1/") {
+            self.server_url(path)
+        } else {
+            format!("{}{}", self.base_url.trim_end_matches('/'), path)
+        })
+    }
+
+    /// `base_url` for a person to read: without the `user:password@` it may carry.
+    pub fn shown_url(&self) -> String {
+        let Some((scheme, rest)) = self.base_url.split_once("://") else {
+            return self.base_url.clone();
+        };
+        let host_ends = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        match rest[..host_ends].rfind('@') {
+            Some(at) => format!("{scheme}://***@{}", &rest[at + 1..]),
+            None => self.base_url.clone(),
+        }
+    }
+
+    /// `path` on this endpoint's server: `base_url` without the trailing `/v1` that
+    /// OpenAI clients put there, since a path here brings its own or (`/health`) has none.
+    pub fn server_url(&self, path: &str) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        let root = match base.strip_suffix("/v1") {
+            // `http://v1`: that was the host.
+            Some(rest) if !rest.ends_with('/') => rest,
+            _ => base,
+        };
+        format!("{root}{path}")
     }
 }
 
@@ -451,6 +520,65 @@ impl ItemResult {
     }
 }
 
+/// One terminal record recovered from a result store, for rebuilding a lost
+/// checkpoint (`SqliteQueue::settle`, in `forge-queue`).
+///
+/// It carries only what settling a queue row needs. Deliberately *not* the whole
+/// [`ItemResult`]: a rebuild walks every result the store holds, and holding a full
+/// response body per record would put the recovery path's memory in proportion to the
+/// generated bytes rather than to the id count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalRecord {
+    pub custom_id: String,
+    /// Attempts the original run spent on the item, when the store records it.
+    /// `None` when the store can only name the id — the object-store backend
+    /// recovers ids from a prefix listing, which costs one LIST page per thousand
+    /// ids instead of one GET per id. A settled row keeps its existing `attempts`
+    /// in that case rather than claiming a number nothing measured.
+    pub attempts: Option<u32>,
+    /// The dead-letter reason, when the store records it. Always `None` for a
+    /// successful record; `None` on a dead record means the store could not supply
+    /// one, and the row's reason is left for `SqliteQueue::settle` to fill in.
+    pub last_error: Option<String>,
+}
+
+impl TerminalRecord {
+    /// A record naming only the id — what a listing-only store can supply.
+    pub fn id_only(custom_id: impl Into<String>) -> Self {
+        Self {
+            custom_id: custom_id.into(),
+            attempts: None,
+            last_error: None,
+        }
+    }
+}
+
+/// One bounded page of terminal records, successes and dead-letters kept apart.
+///
+/// Separation is the point: a rebuild must settle a successful id to `done` and a
+/// dead-lettered one to `dead_letter`, and a single merged id set — which is all
+/// [`ResultStore::emitted_ids`](crate::ResultStore::emitted_ids) has ever
+/// offered — cannot tell them apart. Marking everything `done` would lose the
+/// dead-letter ledger; marking everything `dead_letter` would hide finished work
+/// behind a requeue.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TerminalBatch {
+    pub done: Vec<TerminalRecord>,
+    pub dead: Vec<TerminalRecord>,
+}
+
+impl TerminalBatch {
+    pub fn len(&self) -> usize {
+        self.done.len() + self.dead.len()
+    }
+
+    /// True when the reader has reached the end of the store. The loop condition:
+    /// an empty page is the only end-of-stream signal.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Coarse run status. Authoritative per-item progress lives in the queue rows;
 /// this is metadata for `forge status` / the (later) control plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -552,6 +680,51 @@ mod tests {
             w.request_url("/v1/embeddings").unwrap(),
             "http://gpu1:8000/v1/embeddings"
         );
+    }
+
+    #[test]
+    fn a_base_url_may_end_in_v1() {
+        // How every OpenAI client writes it, and how our own `--workers` example does.
+        // The paths carry the `/v1` too, so joining them as they are sent every item to
+        // `/v1/v1/chat/completions`: a 404, and a dead letter each.
+        for base in ["https://api.example.com/v1", "https://api.example.com/v1/"] {
+            let w = WorkerSpec::new("spill", base, EndpointKind::Chat);
+            for path in ["", "/v1/chat/completions"] {
+                assert_eq!(
+                    w.request_url(path).unwrap(),
+                    "https://api.example.com/v1/chat/completions"
+                );
+            }
+            // An item that leaves the version to the base keeps working.
+            assert_eq!(
+                w.request_url("/chat/completions").unwrap(),
+                "https://api.example.com/v1/chat/completions"
+            );
+            assert_eq!(w.server_url("/health"), "https://api.example.com/health");
+        }
+        // A path in front of it, as a gateway has, is kept.
+        let w = WorkerSpec::new("gw", "http://gw/team-a/v1", EndpointKind::Chat);
+        assert_eq!(
+            w.request_url("").unwrap(),
+            "http://gw/team-a/v1/chat/completions"
+        );
+        // `v1` as a host is not a version.
+        let w = WorkerSpec::new("w", "http://v1", EndpointKind::Chat);
+        assert_eq!(w.request_url("").unwrap(), "http://v1/v1/chat/completions");
+        assert_eq!(w.server_url("/health"), "http://v1/health");
+    }
+
+    #[test]
+    fn a_shown_url_carries_no_credentials() {
+        let shown = |url: &str| WorkerSpec::new("w", url, EndpointKind::Chat).shown_url();
+        assert_eq!(shown("http://gpu1:8000/v1"), "http://gpu1:8000/v1");
+        assert_eq!(
+            shown("https://me:s3cret@gw/a@b/v1"),
+            "https://***@gw/a@b/v1"
+        );
+        assert_eq!(shown("https://me:p@ss@gw"), "https://***@gw");
+        assert_eq!(shown("http://gw/users/@me"), "http://gw/users/@me");
+        assert_eq!(shown("gpu1:8000"), "gpu1:8000");
     }
 
     #[test]

@@ -15,6 +15,15 @@ work distributor** — explicitly **NOT** a workflow/DAG scheduler.
 [![Images](https://img.shields.io/github/actions/workflow/status/lucheeseng827/forge/docker.yml?label=images)](https://github.com/lucheeseng827/forge/actions/workflows/docker.yml)
 [![Docker pulls](https://img.shields.io/docker/pulls/mancube/forge)](https://hub.docker.com/r/mancube/forge)
 [![Image size](https://img.shields.io/docker/image-size/mancube/forge?sort=semver&label=image)](https://hub.docker.com/r/mancube/forge)
+[![Platforms](https://img.shields.io/badge/platform-linux%2Famd64%20%7C%20arm64-informational)](https://hub.docker.com/r/mancube/forge)
+
+**Status: released.** The current release is **0.4.0**. Each tagged release publishes:
+- static Linux binaries (x86_64) of `forge` and `forge-agent`, attached to the
+  [release](https://github.com/lucheeseng827/forge/releases) with their checksums;
+- the multi-arch image `mancube/forge` (`linux/amd64`, `linux/arm64`), tagged `vX.Y.Z` and
+  `latest`;
+- the coordinator Helm chart as an OCI artifact,
+  `oci://registry-1.docker.io/mancube/forge-chart` (engines stay bring-your-own).
 
 ## The gap
 
@@ -42,6 +51,9 @@ straight out of `forge import`) drive an Anthropic-compatible API natively,
 with usage metered into the same cost ledger.
 
 ```sh
+# which endpoints answer, what they serve, how busy they are (sends no inference):
+forge fleet --workers http://gpu1:8000,http://gpu2:8000
+
 forge run \
   --input prompts.jsonl \
   --workers http://gpu1:8000,http://gpu2:8000 \
@@ -51,11 +63,16 @@ forge run \
 
 # kill the coordinator (or a worker) mid-run, then:
 forge resume   --checkpoint .forge/state.db          # reuses the original run's --out automatically
-forge status   --checkpoint .forge/state.db          # counts + success_rate + retry dist + failure mix
+forge status   --checkpoint .forge/state.db          # counts, speed + ETA, success_rate, retries, failure mix
 forge status   --checkpoint .forge/state.db --json   # machine-readable report (monitoring/alerting)
 forge status   --checkpoint .forge/state.db --prometheus   # Prometheus textfile metrics to scrape
 forge sweep    --checkpoint .forge/state.db   # re-queue leased-but-no-result items (results land on the next run/resume)
 forge verify   --input prompts.jsonl --results results.jsonl     # prove every custom_id has a terminal result (bounded RAM; exit≠0 on a gap)
+
+# lost the checkpoint but not the results? rebuild it from them, then resume —
+# only the genuinely missing items run, instead of the whole input a second time
+forge rebuild  --input prompts.jsonl --out results.jsonl --checkpoint .forge/new.db
+forge resume   --checkpoint .forge/new.db --workers http://gpu1:8000
 ```
 
 No GPU handy? [`examples/`](./examples/) ships a zero-dependency mock
@@ -143,6 +160,8 @@ forge cost --results results.jsonl \
 # online: $28750.0000  →  saved $26750.0000 (93.0%)
 ```
 
+Add `--by model` or `--by worker` for a line each.
+
 It's honest both ways: on a tiny job that doesn't amortize the GPU bill, the
 "saved" figure goes negative — telling you the batch wasn't worth a dedicated fleet.
 
@@ -203,6 +222,15 @@ no input⨝output join). `forge audit --checkpoint <db>` reports what a `resume`
 would reclaim — pending + orphaned leases from dead/spot-killed workers — without
 that join.
 
+And if the checkpoint itself is gone — the one piece of state that is not
+reconstructible from the others — `forge rebuild --input … --out … --checkpoint …`
+reconstructs it anyway, from the results the store still holds: the surviving
+successes become `done`, the surviving dead-letters `dead`, and `resume` then runs
+only what nobody has a result for. The alternative was re-running the whole input,
+which is worse than slow: the emitted-id dedup that makes resume safe would **drop
+every re-run result at the door**, so the GPU bill came twice and the results file
+never changed.
+
 ## Build a static binary
 
 The single static binary is the whole pitch — no Python, no shared libs to ship.
@@ -239,7 +267,7 @@ cargo build -p forge-cli --release --features object_store
 AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… AWS_REGION=us-east-1 \
   forge run --input prompts.jsonl --workers http://gpu1:8000 \
     --out s3://my-bucket/run-42/ --checkpoint .forge/state.db
-forge resume --checkpoint .forge/state.db                          # reuses the recorded s3:// URL
+forge resume --checkpoint .forge/state.db --workers http://gpu1:8000   # reuses the recorded s3:// URL
 forge cost   --results s3://my-bucket/run-42/ --gpu-cost 2000 --online-per-mtok-input 0.50
 forge verify --input prompts.jsonl --results s3://my-bucket/run-42/   # completeness over the objects
 ```
@@ -419,12 +447,19 @@ down, or autoscales instances.
       types) — the coordinator stays the single writer
 - [x] **Load-aware dispatch (B3):** dispatch biases toward the least-loaded ready
       worker using each engine's own queue-depth metric (vLLM `vllm:num_requests_waiting`
-      from `/metrics`, llama.cpp busy `/slots`, SGLang `/get_server_info`) — read
+      from `/metrics`, llama.cpp busy `/slots`, SGLang `/v1/loads`) — read
       best-effort during the health probe into a cached `Worker::load()`, so the pick
       stays a synchronous index (no await in the fan-out, no spawn/Arc). It fills the
       idlest engines first up to their cap and **degrades to exact round-robin** when
       no metric is exposed (a true no-op); `--no-load-aware` forces round-robin. Pure
       flow control — no per-item routing, zero new deps
+- [x] **Finds an engine's limit, and shares it (`--concurrency auto`, `--yield`):** both
+      opt-in, both from the engine's own running and waiting counts (vLLM, SGLang,
+      llama.cpp). `auto` grows each worker until its engine queues and settles there, so
+      there is no cap to look up. `--yield` keeps one request in an engine while other
+      people are using it and takes it back when they leave, so a batch can live on GPUs
+      that also serve. `--engine-priority N` lets vLLM order the rest. Measured on a
+      simulated engine; not yet on a real GPU
 - [x] **Request-rate ceiling (`governor`, optional):** an opt-in global GCRA req/sec
       cap for a worker (e.g. against a shared engine or a cloud Batch API's RPS limit),
       orthogonal to AIMD — AIMD caps in-flight *concurrency*, this caps the emission

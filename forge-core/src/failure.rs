@@ -119,6 +119,10 @@ mod tests {
                 "worker: retries exhausted after 5 attempt(s): request error: operation timed out",
                 FailureKind::Timeout,
             ),
+            (
+                "gave up after 5 lease(s), each on a worker that failed: request error: connection refused",
+                FailureKind::Connection,
+            ),
             ("something unexpected", FailureKind::Other),
         ];
         for (s, want) in cases {

@@ -5,11 +5,11 @@
 //! They run the real binary in a child process, so a regression shows up as a failed
 //! assertion here rather than as an abort that takes the test harness with it.
 
-use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const KEY: &str = "sk-hostile-test";
 
@@ -34,11 +34,6 @@ impl Server {
         let dir = std::env::temp_dir().join(format!("forge-hostile-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         let log = dir.with_extension("stderr.log");
         let bin = env!("CARGO_BIN_EXE_forge");
         let mut cmd = match nofile {
@@ -51,22 +46,21 @@ impl Server {
                 c
             }
         };
-        let child = cmd
+        let mut child = cmd
             .env("FORGE_API_KEY", KEY)
-            .args(["serve-batch", "--listen", &format!("127.0.0.1:{port}")])
+            .args(["serve-batch", "--listen", "127.0.0.1:0"])
             .arg("--data-dir")
             .arg(&dir)
             .args(["--workers", "http://127.0.0.1:1"])
             .args(["--threads", &threads.to_string()])
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < deadline, "serve-batch never started");
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        let port = port_of(&mut child).unwrap_or_else(|| {
+            let log = std::fs::read_to_string(&log).unwrap_or_default();
+            panic!("serve-batch did not start:\n{log}")
+        });
         Server {
             child,
             port,
@@ -87,8 +81,11 @@ impl Server {
 
     /// The server still answers a fresh, well-formed request promptly.
     fn assert_healthy(&mut self, after: &str) {
-        assert!(self.alive(), "the server process died after {after}");
         let log = std::fs::read_to_string(&self.log).unwrap_or_default();
+        assert!(
+            self.alive(),
+            "the server process died after {after}:\n{log}"
+        );
         assert!(
             !log.contains("panicked"),
             "the server panicked after {after}:\n{log}"
@@ -111,6 +108,21 @@ impl Drop for Server {
         let _ = std::fs::remove_dir_all(&self.dir);
         let _ = std::fs::remove_file(&self.log);
     }
+}
+
+/// The port a server started with `--listen 127.0.0.1:0` says it got. `None` if it exited
+/// instead.
+///
+/// The server has to take the port itself. A test that picks a free one must release it
+/// first, and the kernel may then give it to a test running beside it. Only one of the two
+/// servers can start, and the other's test talks to the wrong one and finds its own dead.
+fn port_of(server: &mut Child) -> Option<u16> {
+    let stdout = server.stdout.take().expect("stdout is piped");
+    let mut line = String::new();
+    BufReader::new(stdout).read_line(&mut line).ok()?;
+    let (_, rest) = line.split_once("http://127.0.0.1:")?;
+    let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    digits.parse().ok()
 }
 
 /// Everything the server sends until it closes the connection or goes quiet for the

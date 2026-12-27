@@ -34,13 +34,14 @@
 
 use std::io::Read;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use forge_core::{
     now_ms, ForgeError, Item, ItemError, ItemResponse, ItemResult, Queue, ResultStore,
+    PROGRESS_EVERY,
 };
 use forge_proto::{
     AckReply, InterruptionNotice, LeaseGrant, LeasePull, ResultPost, WireItem, WireOutcome,
@@ -311,21 +312,38 @@ where
         .ok_or_else(|| transport("server bound to a non-IP address"))?;
     let stop = Arc::new(AtomicBool::new(false));
     let handle = tokio::runtime::Handle::current();
+    let finished = Arc::new(AtomicU64::new(0));
 
     let mut handles = Vec::new();
+    {
+        let (rt, stop) = (handle.clone(), Arc::clone(&stop));
+        let (queue, finished) = (Arc::clone(&queue), Arc::clone(&finished));
+        handles.push(std::thread::spawn(move || {
+            record_progress(&rt, &*queue, &finished, &stop)
+        }));
+    }
     for _ in 0..cfg.threads.max(1) {
         let server = Arc::clone(&server);
         let stop = Arc::clone(&stop);
         let queue = Arc::clone(&queue);
         let store = Arc::clone(&store);
         let token = token.clone();
+        let finished = Arc::clone(&finished);
         let rt = handle.clone();
         handles.push(std::thread::spawn(move || {
             // Poll with a timeout so the `stop` flag is observed promptly.
             while !stop.load(Ordering::SeqCst) {
                 match server.recv_timeout(Duration::from_millis(200)) {
                     Ok(Some(req)) => {
-                        handle_request(&rt, req, &queue, &store, default_lease, token.as_deref());
+                        handle_request(
+                            &rt,
+                            req,
+                            &queue,
+                            &store,
+                            default_lease,
+                            token.as_deref(),
+                            &finished,
+                        );
                     }
                     Ok(None) => continue, // idle timeout — re-check `stop`
                     Err(_) => break,
@@ -348,6 +366,7 @@ fn handle_request<Q, S>(
     store: &Arc<S>,
     default_lease: Duration,
     token: Option<&str>,
+    finished: &AtomicU64,
 ) where
     Q: Queue + Send + Sync + 'static,
     S: ResultStore + Send + Sync + 'static,
@@ -395,7 +414,16 @@ fn handle_request<Q, S>(
         }
     };
 
-    let outcome = route(rt, &method, &path, &body, queue, store, default_lease);
+    let outcome = route(
+        rt,
+        &method,
+        &path,
+        &body,
+        queue,
+        store,
+        default_lease,
+        finished,
+    );
     let response = match outcome {
         Ok(json) => tiny_http::Response::from_string(json)
             .with_header(json_header())
@@ -405,7 +433,32 @@ fn handle_request<Q, S>(
     let _ = req.respond(response);
 }
 
-#[allow(clippy::type_complexity)]
+/// Record what the agents have finished every [`PROGRESS_EVERY`], so `forge status` can
+/// tell how fast this queue is going, as it can for a `forge run`.
+fn record_progress<Q: Queue>(
+    rt: &tokio::runtime::Handle,
+    queue: &Q,
+    finished: &AtomicU64,
+    stop: &AtomicBool,
+) {
+    // A sample that is lost makes the speed read low for a while, and nothing more.
+    let check = |recorded: Result<(), ForgeError>| {
+        if let Err(e) = recorded {
+            tracing::debug!(error = %e, "could not record progress");
+        }
+    };
+    check(rt.block_on(queue.start_progress()));
+    let mut last = Instant::now();
+    while !stop.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(200));
+        if last.elapsed() >= PROGRESS_EVERY {
+            last = Instant::now();
+            check(rt.block_on(queue.record_progress(finished.swap(0, Ordering::Relaxed))));
+        }
+    }
+}
+
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn route<Q, S>(
     rt: &tokio::runtime::Handle,
     method: &tiny_http::Method,
@@ -414,6 +467,7 @@ fn route<Q, S>(
     queue: &Arc<Q>,
     store: &Arc<S>,
     default_lease: Duration,
+    finished: &AtomicU64,
 ) -> Result<String, (u16, String)>
 where
     Q: Queue + Send + Sync + 'static,
@@ -450,6 +504,7 @@ where
             let acked = rt
                 .block_on(apply_result(queue, store, &post))
                 .map_err(internal)?;
+            finished.fetch_add(u64::from(acked), Ordering::Relaxed);
             serde_json::to_string(&AckReply { acked }).map_err(internal)
         }
         "/v1/interruption" => {
@@ -565,15 +620,6 @@ mod tests {
     use forge_queue::SqliteQueue;
     use forge_store::JsonlStore;
 
-    // The two socket tests each drive a real reqwest client against a `tiny_http`
-    // coordinator. On a CPU-constrained box (this CI runner has 4 cores) running both
-    // at once oversubscribes the scheduler badly enough that the client's reactor
-    // thread can be starved for a minute, stalling a request until it errors. They
-    // exercise independent state, so serialize them — each then runs like it does in
-    // isolation (where it is rock-solid). Kept small and few-threaded for the same
-    // reason: a real deployment never co-locates the agent and coordinator like this.
-    static SOCKET_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     /// Serve the coordinator on its OWN dedicated runtime so its `block_on`-bridged
     /// async work (Queue/ResultStore I/O) has an isolated reactor + blocking pool and
     /// never competes with the client for the (current-thread) test runtime — the
@@ -685,8 +731,6 @@ mod tests {
 
     #[tokio::test]
     async fn end_to_end_over_a_real_socket() {
-        let _serial = SOCKET_TEST.lock().await;
-
         // Coordinator side: a real in-memory queue hydrated with 12 items + a JSONL
         // store, served over an ephemeral localhost port.
         let queue = Arc::new(SqliteQueue::open_in_memory().expect("queue"));
@@ -739,9 +783,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_post_is_a_harmless_no_op() {
-        let _serial = SOCKET_TEST.lock().await;
+    async fn the_speed_of_a_served_queue_can_be_read() {
+        let queue = Arc::new(SqliteQueue::open_in_memory().expect("queue"));
+        let items: Vec<Item> = (0..12).map(|i| item(&format!("s{i}"))).collect();
+        queue.enqueue(&items).await.expect("hydrate");
+        let out = tmp("speed");
+        let _ = std::fs::remove_file(&out);
+        let store = Arc::new(JsonlStore::new(&out));
+        let (server_rt, server) =
+            serve_on_dedicated_runtime(Arc::clone(&queue), Arc::clone(&store), 2);
 
+        let coord = HttpCoordinator::new(server.base_url()).expect("client");
+        let cfg = AgentConfig {
+            worker_id: "gpu1".into(),
+            max_lease: 5,
+            lease_secs: 30,
+            poll_idle: Duration::from_millis(5),
+            max_idle_polls: 2,
+        };
+        run_agent(&cfg, &coord, &EchoWorker::new(), &Drain::new())
+            .await
+            .expect("run");
+
+        // Known once the server has recorded its first sample.
+        let deadline = Instant::now() + 6 * PROGRESS_EVERY;
+        let speed = loop {
+            if let Some(speed) = queue.items_per_sec().await {
+                break speed;
+            }
+            assert!(Instant::now() < deadline, "no speed was recorded");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        // 12 items, over the one interval there has been.
+        let most = 12.0 / PROGRESS_EVERY.as_secs_f64();
+        assert!(speed > 0.0 && speed <= most * 1.05, "{speed}");
+        server.shutdown();
+        server_rt.shutdown_background();
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[tokio::test]
+    async fn stale_post_is_a_harmless_no_op() {
         // Post a result for an item the queue never leased (generation it can't match)
         // → the fenced ack returns false, but the call still succeeds (no error path).
         let queue = Arc::new(SqliteQueue::open_in_memory().expect("queue"));
@@ -778,8 +860,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_tokened_coordinator_serves_only_agents_that_hold_the_token() {
-        let _serial = SOCKET_TEST.lock().await;
-
         let queue = Arc::new(SqliteQueue::open_in_memory().expect("queue"));
         let items: Vec<Item> = (0..6).map(|i| item(&format!("t{i}"))).collect();
         queue.enqueue(&items).await.expect("hydrate");

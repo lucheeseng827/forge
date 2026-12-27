@@ -2,13 +2,16 @@
 //!
 //! Subcommands: `run` (hydrate + fan out), `resume` (continue from a checkpoint),
 //! `status` (queue cardinalities + retry metrics), `sweep` (re-queue expired
-//! leases), `import` (normalize an OpenAI/Anthropic/Bedrock batch file), `cost`
-//! (the token cost-arbitrage report), and `verify` (bounded-RAM completeness sweep).
+//! leases), `fleet` (what the endpoints are, before a run), `import` (normalize an
+//! OpenAI/Anthropic/Bedrock batch file), `cost` (the token cost-arbitrage report), and
+//! `verify` (bounded-RAM completeness sweep).
 //! forge is a batch-inference work distributor — it has no DAG, cron, or fleet
 //! provisioning.
 
+mod fleet;
 mod hooks;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,8 +22,8 @@ use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
 use forge_batch::{serve_batch, BatchConfig, HttpFleet};
 use forge_core::{
-    compute_cost, BatchRun, CostInputs, EndpointKind, EngineHint, ForgeError, JobTotals, Queue,
-    ResponseCheck, RetryPolicy, RunConfig, WorkerSpec,
+    compute_cost, BatchRun, CostInputs, CostReport, EndpointKind, EngineHint, ForgeError,
+    JobTotals, Queue, ResponseCheck, RetryPolicy, RunConfig, UsageSplit, UsageTotals, WorkerSpec,
 };
 use forge_queue::SqliteQueue;
 use forge_store::JsonlStore;
@@ -183,6 +186,16 @@ enum Cmd {
     Run(RunArgs),
     /// Continue an interrupted run from CHECKPOINT (queue already hydrated).
     Resume(ResumeArgs),
+    /// Rebuild a LOST checkpoint from the input and the results that survived, so a
+    /// `resume` runs only what is genuinely missing instead of the whole input.
+    /// Hydrates a fresh checkpoint from --input, then marks terminal every id the
+    /// store at --out already holds (successes done, dead-letters dead). Stateless
+    /// recovery: it contacts no worker and runs no inference.
+    Rebuild(RebuildArgs),
+    /// Look at the WORKERS before spending anything on them: which answer, what engine
+    /// and models each one says it has, how busy it is, and how a run would load it.
+    /// Sends no inference. Exits 1 if any endpoint could not be used.
+    Fleet(FleetArgs),
     /// Print queue cardinalities (pending / leased / done / dead).
     Status(StatusArgs),
     /// Resume-readiness audit: what a `resume` would reclaim (pending + orphaned
@@ -224,6 +237,8 @@ impl Cmd {
         match self {
             Cmd::Run(_) => "run",
             Cmd::Resume(_) => "resume",
+            Cmd::Rebuild(_) => "rebuild",
+            Cmd::Fleet(_) => "fleet",
             Cmd::Status(_) => "status",
             Cmd::Audit(_) => "audit",
             Cmd::Sweep(_) => "sweep",
@@ -305,12 +320,25 @@ struct WorkerArgs {
     /// Endpoint kind every item hits.
     #[arg(long, value_enum, default_value_t = EndpointArg::Chat)]
     endpoint: EndpointArg,
-    /// Per-worker in-flight cap (= the engine's max-num-seqs / --parallel).
+    /// Per-worker in-flight cap (= the engine's max-num-seqs / --parallel), or `auto`
+    /// to find each engine's from its own queue.
     /// `run`/`serve-batch` default to 256 when omitted; `resume` defaults to the
     /// value the original `run` recorded in the checkpoint, so a bare resume can
     /// never restart AIMD at a ceiling the fleet was not configured for.
     #[arg(long)]
-    concurrency: Option<usize>,
+    concurrency: Option<Concurrency>,
+    /// Share the engines: while one has requests that are not forge's, keep only
+    /// --yield-floor of forge's in it. Give it again on `resume`.
+    #[arg(long = "yield")]
+    give_way: bool,
+    /// Requests to keep in an engine that --yield is giving way on.
+    #[arg(long, default_value_t = 1, requires = "give_way", value_parser = clap::value_parser!(u32).range(1..))]
+    yield_floor: u32,
+    /// Put this `priority` on every request to a vLLM engine that does not have one, so
+    /// that the engine runs forge's after everyone else's (0). The engine needs
+    /// `--scheduling-policy priority`.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(i32).range(1..))]
+    engine_priority: Option<i32>,
     /// Visibility-timeout floor in seconds before the reaper re-queues a lease.
     #[arg(long, default_value_t = 300)]
     lease_secs: u64,
@@ -322,7 +350,13 @@ struct WorkerArgs {
     /// Seconds to wait for a worker to become ready before giving up.
     #[arg(long, default_value_t = 60)]
     ready_grace_secs: u64,
-    /// Max attempts per item before dead-lettering. Must be ≥ 1 (the worker treats a
+    /// Seconds between health/load probes of every worker while the run works — how soon
+    /// a worker that came back is given work again. `0` probes only at the start and
+    /// when no worker is ready.
+    #[arg(long, default_value_t = 5)]
+    probe_secs: u64,
+    /// Max attempts per item before dead-lettering: tries within one lease, and leases
+    /// lost to workers that died under it. Must be ≥ 1 (the worker treats a
     /// value below 1 as 1, so `0` is rejected rather than silently doing something
     /// else than the flag says).
     #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
@@ -335,9 +369,62 @@ struct WorkerArgs {
     require: RequireArg,
     /// Disable load-aware dispatch (B3) and force flat round-robin. Load-aware bias is
     /// on by default and is itself a no-op unless an engine exposes a queue-depth
-    /// metric (vLLM /metrics, llama.cpp /slots, SGLang /get_server_info).
+    /// metric (vLLM /metrics, llama.cpp /slots, SGLang /v1/loads).
     #[arg(long, default_value_t = false)]
     no_load_aware: bool,
+}
+
+/// `--concurrency`: a number, or `auto`.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum Concurrency {
+    Auto,
+    Cap(usize),
+}
+
+impl std::str::FromStr for Concurrency {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        if s.eq_ignore_ascii_case("auto") {
+            return Ok(Concurrency::Auto);
+        }
+        s.parse()
+            .map(Concurrency::Cap)
+            .map_err(|_| "expected a number or `auto`".into())
+    }
+}
+
+impl std::fmt::Display for Concurrency {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Concurrency::Auto => f.write_str("auto"),
+            Concurrency::Cap(n) => n.fmt(f),
+        }
+    }
+}
+
+impl Concurrency {
+    fn apply(self, spec: WorkerSpec) -> WorkerSpec {
+        match self {
+            Concurrency::Auto => spec.auto_concurrency(),
+            Concurrency::Cap(n) => spec.concurrency(n),
+        }
+    }
+
+    /// As the checkpoint records it: a cap is at least 1, which leaves 0 for `auto`.
+    fn recorded(self) -> usize {
+        match self {
+            Concurrency::Auto => 0,
+            Concurrency::Cap(n) => n.max(1),
+        }
+    }
+
+    fn from_recorded(n: usize) -> Self {
+        match n {
+            0 => Concurrency::Auto,
+            n => Concurrency::Cap(n),
+        }
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
@@ -417,6 +504,54 @@ struct ServeBatchArgs {
     threads: usize,
     #[command(flatten)]
     workers: WorkerArgs,
+}
+
+#[derive(clap::Args)]
+struct RebuildArgs {
+    /// The forge-native input JSONL the lost run was hydrated from. This is the id
+    /// universe: an id the store holds that is not in here is reported, not invented.
+    #[arg(long)]
+    input: PathBuf,
+    /// Where the lost run's results went — the local results JSONL (its
+    /// `.dead.jsonl` sibling is read too) or the object-store URL. Read-only here;
+    /// the rebuild writes nothing to it.
+    #[arg(long)]
+    out: PathBuf,
+    /// The checkpoint to build. Must not already hold items: rebuilding into a live
+    /// checkpoint is refused, because the rebuild would be reasoning about a queue
+    /// something else is still writing to.
+    #[arg(long)]
+    checkpoint: PathBuf,
+    /// Ids settled per transaction. The only memory knob: a page of ids is the peak
+    /// working set, so the default recovers a 50M-item run in a few MB. Must be ≥ 1
+    /// (a page of 0 would never finish), so `0` is rejected rather than silently
+    /// treated as 1.
+    #[arg(long, default_value_t = 10_000, value_parser = clap::value_parser!(u64).range(1..))]
+    batch: u64,
+    /// Per-worker in-flight cap (or `auto`) to record for a later bare `resume`, as `run
+    /// --concurrency` would have. Defaults to what `run` defaults to.
+    #[arg(long)]
+    concurrency: Option<Concurrency>,
+    /// Emit a machine-readable JSON report instead of the human summary.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct FleetArgs {
+    /// The same entries `forge run --workers` takes: `[name=][engine:]url`, separated by
+    /// commas.
+    #[arg(long, value_delimiter = ',', required = true)]
+    workers: Vec<String>,
+    /// Engine behind the entries that do not name one.
+    #[arg(long, value_enum, default_value_t = EngineArg::Vllm)]
+    engine: EngineArg,
+    /// The per-worker cap (or `auto`) the run would be given.
+    #[arg(long, default_value_t = DEFAULT_CONCURRENCY)]
+    concurrency: Concurrency,
+    /// One machine-readable JSON object instead of the table.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(clap::Args)]
@@ -550,9 +685,21 @@ struct CostArgs {
     /// omitted they're priced at the full input rate (never overstates savings).
     #[arg(long)]
     online_per_mtok_cached_input: Option<f64>,
+    /// Add a line for each model that answered, or for each worker.
+    #[arg(long, value_enum)]
+    by: Option<CostBy>,
     /// Machine-readable JSON output.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, ValueEnum, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum CostBy {
+    /// The `model` each response names.
+    Model,
+    /// The `--workers` entry that answered.
+    Worker,
 }
 
 #[derive(clap::Args)]
@@ -659,6 +806,20 @@ impl From<EndpointArg> for EndpointKind {
     }
 }
 
+/// Resolve one `--workers` entry into a [`WorkerSpec`].
+fn worker_spec(
+    index: usize,
+    entry: &str,
+    fleet_engine: EngineArg,
+    endpoint: EndpointKind,
+) -> anyhow::Result<WorkerSpec> {
+    let parsed = parse_worker_entry(index, entry)?;
+    // A per-entry hint wins; otherwise the fleet-wide `--engine` applies, so a
+    // single-engine fleet is written exactly as before.
+    let engine = parsed.engine.unwrap_or(fleet_engine);
+    Ok(WorkerSpec::new(parsed.id, parsed.url, endpoint).engine_hint(engine.into()))
+}
+
 impl WorkerArgs {
     /// The retry envelope from `--max-attempts`. The **worker** owns the retry loop,
     /// so this must be applied to each `HttpWorker` (via `with_retry`) for the flag
@@ -671,9 +832,9 @@ impl WorkerArgs {
     }
 
     /// The resolved [`WorkerSpec`]s (URLs + endpoint + concurrency + engine hint), used
-    /// by `serve-batch`'s [`HttpFleet`] which rebuilds a fresh `HttpWorker` fleet per
-    /// batch. Mirrors [`build_workers`](Self::build_workers) minus the client construction.
-    fn worker_specs(&self, concurrency: usize) -> anyhow::Result<Vec<WorkerSpec>> {
+    /// by `serve-batch`'s [`HttpFleet`], which builds the endpoints every batch shares.
+    /// Mirrors [`build_workers`](Self::build_workers) minus the client construction.
+    fn worker_specs(&self, concurrency: Concurrency) -> anyhow::Result<Vec<WorkerSpec>> {
         // NOT infallible: the comment here used to claim `build_workers` surfaces the
         // error before this runs, but `serve-batch` calls this directly and never
         // reaches `build_workers`. With `.ok()` a failing entry was silently dropped —
@@ -689,22 +850,124 @@ impl WorkerArgs {
     }
 
     /// Resolve one `--workers` entry into a [`WorkerSpec`].
-    fn spec_for(&self, i: usize, entry: &str, concurrency: usize) -> anyhow::Result<WorkerSpec> {
-        let parsed = parse_worker_entry(i, entry)?;
-        Ok(WorkerSpec::new(parsed.id, parsed.url, self.endpoint.into())
-            .concurrency(concurrency)
-            // A per-entry hint wins; otherwise the fleet-wide `--engine` applies,
-            // so a single-engine fleet is written exactly as before.
-            .engine_hint(parsed.engine.map_or_else(|| self.engine.into(), Into::into)))
+    fn spec_for(
+        &self,
+        i: usize,
+        entry: &str,
+        concurrency: Concurrency,
+    ) -> anyhow::Result<WorkerSpec> {
+        let spec = worker_spec(i, entry, self.engine, self.endpoint.into())?;
+        let mut spec = concurrency.apply(spec);
+        spec.yield_floor = self.give_way.then_some(self.yield_floor as usize);
+        spec.engine_priority = self.engine_priority;
+        Ok(spec)
     }
 
-    fn build_workers(&self, concurrency: usize) -> anyhow::Result<Vec<HttpWorker>> {
+    /// Refuse the settings that could not do what they say on this fleet, and name the
+    /// workers they will not reach. `--yield` that silently does nothing is discovered by
+    /// the people it was meant to protect.
+    fn check_flow(&self, concurrency: Concurrency) -> anyhow::Result<()> {
+        let auto = concurrency == Concurrency::Auto;
+        let refuse = |why: &str| Err(ForgeError::Config(why.into()).into());
+        if (auto || self.give_way) && self.probe_secs == 0 {
+            return refuse(
+                "--concurrency auto and --yield work from the probes that --probe-secs 0 turns off",
+            );
+        }
+        let specs = self.worker_specs(concurrency)?;
+        if auto || self.give_way {
+            // Where no queue is read there is nothing to mistake, and one hosted API under
+            // two names, each with its own key, is a fair way to use it.
+            let read = specs
+                .iter()
+                .filter(|s| s.engine_hint.metrics_path().is_some());
+            let mut seen: Vec<&WorkerSpec> = Vec::new();
+            for a in read {
+                if let Some(b) = seen.iter().find(|b| b.server_url("") == a.server_url("")) {
+                    return refuse(&format!(
+                        "{} and {} are the same endpoint, and --concurrency auto and --yield \
+                         would each take the other's requests for someone else's. List it once",
+                        b.worker_id, a.worker_id
+                    ));
+                }
+                seen.push(a);
+            }
+        }
+        let without = |has: fn(&WorkerSpec) -> bool| -> Vec<&str> {
+            let lacking = specs.iter().filter(|s| !has(s));
+            lacking.map(|s| s.worker_id.as_str()).collect()
+        };
+
+        let unread = without(|s| s.engine_hint.metrics_path().is_some());
+        if self.give_way && unread.len() == specs.len() {
+            return refuse(
+                "--yield has nothing to go by: a router or a hosted API does not say what \
+                 else is running on it. List the engines themselves in --workers",
+            );
+        }
+        if !unread.is_empty() && self.give_way {
+            tracing::warn!(workers = ?unread, "--yield cannot see other traffic on these, and does not hold back there");
+        }
+        if !unread.is_empty() && auto {
+            tracing::warn!(
+                workers = ?unread, cap = %DEFAULT_CONCURRENCY,
+                "--concurrency auto cannot read a queue on these; they get the default cap"
+            );
+        }
+
+        if self.engine_priority.is_some() {
+            let unranked = without(|s| s.engine_hint == EngineHint::Vllm);
+            if unranked.len() == specs.len() {
+                return refuse("--engine-priority is for vLLM engines, and --workers has none");
+            }
+            if !unranked.is_empty() {
+                tracing::warn!(workers = ?unranked, "--engine-priority is for vLLM; these are sent none");
+            }
+        }
+        Ok(())
+    }
+
+    /// The flags `resume` does not take over from the run, as they would be typed.
+    fn flow_flags(&self) -> Vec<String> {
+        let mut flags = Vec::new();
+        if self.give_way {
+            flags.push(match self.yield_floor {
+                1 => "--yield".to_string(),
+                n => format!("--yield --yield-floor {n}"),
+            });
+        }
+        flags.extend(
+            self.engine_priority
+                .map(|n| format!("--engine-priority {n}")),
+        );
+        flags
+    }
+
+    /// Say which of the flags the run was started with this resume was not given. They are
+    /// there for other people's sake, who are the last to be told by a script that says
+    /// only `forge resume`.
+    fn warn_of_dropped(&self, recorded: &[String]) {
+        fn name(flag: &str) -> Option<&str> {
+            flag.split(' ').next()
+        }
+        let given = self.flow_flags();
+        for flag in recorded {
+            if !given.iter().any(|g| name(g) == name(flag)) {
+                tracing::warn!(
+                    "the run was started with `{flag}` and this resume was not given it, so it \
+                     no longer applies; add it to keep it"
+                );
+            }
+        }
+    }
+
+    fn build_workers(&self, concurrency: Concurrency) -> anyhow::Result<Vec<HttpWorker>> {
         self.workers
             .iter()
             .enumerate()
             .map(|(i, entry)| {
                 let spec = self.spec_for(i, entry, concurrency)?;
-                let url = spec.base_url.clone();
+                let url = spec.shown_url();
                 HttpWorker::new(spec)
                     .map(|w| {
                         w.with_retry(self.retry_policy())
@@ -722,6 +985,7 @@ impl WorkerArgs {
             ready_grace: Duration::from_secs(self.ready_grace_secs),
             retry: self.retry_policy(),
             load_aware: !self.no_load_aware,
+            probe_every: Duration::from_secs(self.probe_secs),
             ..RunConfig::default()
         }
     }
@@ -752,6 +1016,8 @@ async fn run() -> ExitCode {
     let result = match cli.cmd {
         Cmd::Run(a) => cmd_run(a).await,
         Cmd::Resume(a) => cmd_resume(a).await,
+        Cmd::Rebuild(a) => cmd_rebuild(a).await,
+        Cmd::Fleet(a) => cmd_fleet(a).await,
         Cmd::Status(a) => cmd_status(a).await.map(|()| Exit::Complete),
         Cmd::Audit(a) => cmd_audit(a).await.map(|()| Exit::Complete),
         Cmd::Sweep(a) => cmd_sweep(a).await.map(|()| Exit::Complete),
@@ -851,10 +1117,11 @@ async fn cmd_serve_batch(a: ServeBatchArgs) -> anyhow::Result<()> {
     if a.workers.workers.is_empty() {
         anyhow::bail!("serve-batch needs at least one --workers endpoint for the fleet");
     }
-    let specs = a
-        .workers
-        .worker_specs(a.workers.concurrency.unwrap_or(DEFAULT_CONCURRENCY))?;
-    let fleet = HttpFleet::new(specs, a.workers.retry_policy(), a.workers.require.into());
+    let concurrency = a.workers.concurrency.unwrap_or(DEFAULT_CONCURRENCY);
+    a.workers.check_flow(concurrency)?;
+    let specs = a.workers.worker_specs(concurrency)?;
+    let fleet = HttpFleet::new(specs, a.workers.retry_policy(), a.workers.require.into())
+        .context("building the worker fleet")?;
     // A blank key would accept `Bearer ` with nothing after it: refuse it rather than
     // start a server its operator believes is locked.
     let api_key = a
@@ -918,6 +1185,24 @@ fn sibling(base: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Do these two paths name the same file?
+///
+/// Compared literally first, then by canonical form when both resolve — which is what
+/// catches `./out.jsonl` against `out.jsonl`, and a symlink against its target. A path
+/// that does not exist yet cannot be canonicalized, so a `false` here means "not
+/// provably the same", which is the right default for a guard that refuses work.
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    // The same file under two names: a hard link has its own canonical path, so only
+    // identity (device and inode; volume and file index on Windows) sees it.
+    if let Ok(true) = same_file::is_same_file(a, b) {
+        return true;
+    }
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
 async fn cmd_run(a: RunArgs) -> anyhow::Result<Exit> {
     let out = a.out.to_string_lossy().into_owned();
     let object_out = is_object_url(&out);
@@ -950,13 +1235,18 @@ async fn cmd_run(a: RunArgs) -> anyhow::Result<Exit> {
         .into());
     }
 
-    let queue = SqliteQueue::open(&a.checkpoint)?;
     let concurrency = a.workers.concurrency.unwrap_or(DEFAULT_CONCURRENCY);
+    a.workers.check_flow(concurrency)?;
+
+    let queue = SqliteQueue::open(&a.checkpoint)?;
     // Record the output path (URL or local) AND the fleet's per-worker concurrency
     // so `resume` reuses both (avoids a split export, and a bare resume can never
     // restart AIMD at a ceiling the fleet was not configured for).
     queue
-        .record_job(&a.input.to_string_lossy(), &out, concurrency)
+        .record_job(&a.input.to_string_lossy(), &out, concurrency.recorded())
+        .context("recording job metadata")?;
+    queue
+        .record_flags(&a.workers.flow_flags())
         .context("recording job metadata")?;
     // Rejected (malformed / invalid custom_id) lines are preserved for repair: beside
     // the results for a local run, or beside the checkpoint when results go to a remote
@@ -1259,17 +1549,20 @@ async fn run_into_object_store(
 
 /// Sum token usage from object-store results — `forge cost --results <url>` (feature-gated).
 #[cfg(feature = "object_store")]
-async fn object_sum_usage(results: &str) -> anyhow::Result<forge_core::UsageTotals> {
+async fn object_sum_usage(results: &str, by: bool) -> anyhow::Result<(UsageTotals, UsageSplit)> {
     let run = forge_store::objstore_open_run(results)
         .await
         .context("opening the object-store results")?;
-    run.sum_usage()
-        .await
-        .context("summing token usage from object storage")
+    let read = if by {
+        run.split_usage().await
+    } else {
+        run.sum_usage().await.map(|t| (t, UsageSplit::default()))
+    };
+    read.context("summing token usage from object storage")
 }
 
 #[cfg(not(feature = "object_store"))]
-async fn object_sum_usage(results: &str) -> anyhow::Result<forge_core::UsageTotals> {
+async fn object_sum_usage(results: &str, _by: bool) -> anyhow::Result<(UsageTotals, UsageSplit)> {
     anyhow::bail!("object-store results ({results}) need `--features object_store`")
 }
 
@@ -1309,7 +1602,7 @@ async fn object_verify(
 
 /// The per-worker in-flight cap used when neither a flag nor recorded job
 /// metadata supplies one.
-const DEFAULT_CONCURRENCY: usize = 256;
+const DEFAULT_CONCURRENCY: Concurrency = Concurrency::Cap(256);
 
 /// Pick the per-worker concurrency for a resume. An explicit `--concurrency` wins
 /// (the fleet may genuinely have changed), with a warning when it diverges from
@@ -1319,17 +1612,18 @@ const DEFAULT_CONCURRENCY: usize = 256;
 /// configured for is how valid items end up dead-lettered in a 429 storm.
 fn resolve_resume_concurrency(
     queue: &SqliteQueue,
-    supplied: Option<usize>,
-) -> anyhow::Result<usize> {
+    supplied: Option<Concurrency>,
+) -> anyhow::Result<Concurrency> {
     let recorded = queue
         .job_concurrency()
-        .context("reading recorded job metadata")?;
+        .context("reading recorded job metadata")?
+        .map(Concurrency::from_recorded);
     Ok(match (supplied, recorded) {
         (Some(s), Some(r)) => {
             if s != r {
                 tracing::warn!(
-                    supplied = s,
-                    recorded = r,
+                    supplied = %s,
+                    recorded = %r,
                     "overriding the checkpoint's recorded --concurrency"
                 );
             }
@@ -1339,7 +1633,7 @@ fn resolve_resume_concurrency(
         (None, Some(r)) => r,
         (None, None) => {
             tracing::warn!(
-                default = DEFAULT_CONCURRENCY,
+                default = %DEFAULT_CONCURRENCY,
                 "checkpoint has no recorded concurrency (older build); using the default — pass --concurrency to match your fleet"
             );
             DEFAULT_CONCURRENCY
@@ -1387,6 +1681,8 @@ async fn cmd_resume(a: ResumeArgs) -> anyhow::Result<Exit> {
     ensure_object_store_build(&out_str, object_out)?;
 
     let concurrency = resolve_resume_concurrency(&queue, a.workers.concurrency)?;
+    a.workers.check_flow(concurrency)?;
+    a.workers.warn_of_dropped(&queue.run_flags()?);
     let workers = a.workers.build_workers(concurrency)?;
     let cfg = a.workers.run_config();
     // The graceful-drain flag: one signal listener, shared by both output paths.
@@ -1431,6 +1727,689 @@ async fn cmd_resume(a: ResumeArgs) -> anyhow::Result<Exit> {
     Ok(exit)
 }
 
+/// Machine-readable rebuild report (`forge rebuild --json`).
+#[derive(serde::Serialize)]
+struct RebuildReport {
+    /// Input lines read, and rows hydrated from them.
+    lines_read: u64,
+    hydrated: u64,
+    rejected: u64,
+    /// Rows settled from surviving results.
+    recovered_done: u64,
+    recovered_dead: u64,
+    /// Rows that were already terminal before this pass (a re-run of the rebuild).
+    already_terminal: u64,
+    /// Result ids the store holds that the input does not. A warning, not an error.
+    not_in_input: u64,
+    /// Store records that could not be read (a torn line, a stray object).
+    store_records_unreadable: u64,
+    /// What a `resume` now has left to do.
+    pending: u64,
+    done: u64,
+    dead: u64,
+    total: u64,
+}
+
+/// Rebuild a lost checkpoint from the input plus whatever results survived.
+///
+/// **The bill this exists to stop.** A checkpoint is the only record of which items
+/// finished. Lose it — a spot instance's root disk, a deleted PVC, a `--checkpoint`
+/// pointed at `/tmp` — and the recovery was to re-run the whole input. Worse than
+/// merely slow: the result store's emitted-id set short-circuits a `put` for an id it
+/// already holds, so every one of those re-runs burned real GPU minutes and then
+/// **discarded its result at the door**. The whole bill, paid twice, silently, for
+/// nothing. This command reads the results that are still sitting in the store and
+/// settles their rows terminal, so `forge resume` runs only what is genuinely
+/// missing.
+///
+/// It is deliberately a separate command rather than a flag on `resume`. Recovery
+/// reverses nothing and runs nothing: no worker is contacted, no inference is issued,
+/// and the store is opened read-only. An operator can run it, read the report, and
+/// decide — and a `resume` that silently repaired its own checkpoint would be a
+/// surprising thing for a lease queue to do.
+async fn cmd_rebuild(a: RebuildArgs) -> anyhow::Result<Exit> {
+    let out = a.out.to_string_lossy().into_owned();
+    let object_out = is_object_url(&out);
+    ensure_object_store_build(&out, object_out)?;
+    let input_raw = a.input.to_string_lossy().into_owned();
+    if is_object_url(&input_raw) && !cfg!(feature = "object_store") {
+        return Err(ForgeError::Config(format!(
+            "object-store input ({input_raw}) needs a `forge` built with `--features \
+             object_store`; the default binary reads local files only"
+        ))
+        .into());
+    }
+
+    // Clamped to usize: clap already rejects 0, and a page larger than this machine
+    // can index is the same request as "the biggest page you can do". Needed up here
+    // because the first page is read before anything is created on disk.
+    let batch = usize::try_from(a.batch).unwrap_or(usize::MAX);
+
+    // Beside the CHECKPOINT, not the results, which is where `run` would put it. The
+    // results file already has the lost run's reject sidecar next to it, and the sink
+    // appends: pointing this there would interleave a second copy of the same
+    // rejected lines into the file an operator repairs by hand. The checkpoint is
+    // new, so this sidecar is this rebuild's alone.
+    let reject_path = sibling(&a.checkpoint, ".reject.jsonl");
+    // Staged beside the scratch checkpoint and renamed into place with it, for the
+    // same reason the checkpoint is: the sink *appends*, and a rebuild can now be
+    // retried after a failure, so rejects written straight to the final path would be
+    // there a second time after the retry — a repaired-by-hand file quietly growing a
+    // duplicate of every line.
+    let build_path = sibling(&a.checkpoint, ".rebuilding");
+    let staged_rejects = sibling(&build_path, ".reject.jsonl");
+    // ...all of which is only true while none of the files this rebuild creates,
+    // renames or deletes is one it has to READ. `--out x.reject.jsonl` with
+    // `--checkpoint x` names one path for both, so ingest would append rejects into
+    // the very file settlement is about to read; `--input x.rebuilding.reject.jsonl`
+    // would be renamed out from under the operator at publish, and `--input
+    // x.rebuilding.publish` deleted by the cleanup. So every path this rebuild owns —
+    // the claim, its SQLite sidecars, the publish temp, both reject sidecars — is
+    // checked against every local file it reads, before anything exists.
+    let owned: Vec<PathBuf> = ["", "-wal", "-shm", ".publish", ".reject.jsonl"]
+        .into_iter()
+        .map(|s| sibling(&build_path, s))
+        .chain([reject_path.clone()])
+        .collect();
+    // The input as a local path, when it is one — a plain path, or a `file://` URL,
+    // which the object-store build reads from the same disk. The collision checks
+    // below need it: a `file://` input is still a file this rebuild could delete.
+    let input_local: Option<PathBuf> = if !is_object_url(&input_raw) {
+        Some(a.input.clone())
+    } else {
+        url::Url::parse(&input_raw)
+            .ok()
+            .filter(|u| u.scheme() == "file")
+            .and_then(|u| u.to_file_path().ok())
+    };
+    let mut reads: Vec<(&str, PathBuf)> = Vec::new();
+    if !object_out {
+        reads.push(("--out", a.out.clone()));
+        reads.push(("the dead-letter results", sibling(&a.out, ".dead.jsonl")));
+    }
+    if let Some(input) = &input_local {
+        reads.push(("--input", input.clone()));
+    }
+    for (what, read) in &reads {
+        if let Some(mine) = owned.iter().find(|o| same_path(o, read)) {
+            return Err(ForgeError::Config(format!(
+                "{what} is {}, one of the files this rebuild writes or removes beside \
+                 --checkpoint {} (its claim, SQLite journal, publish temp or reject \
+                 sidecar) — reading it would mean reading a file it is changing, and \
+                 the cleanup would delete it. Rename --checkpoint (its working files \
+                 follow it) or move {what} aside.",
+                mine.display(),
+                a.checkpoint.display(),
+            ))
+            .into());
+        }
+    }
+    // `--out` naming the input file itself. Every request line carries a `custom_id`,
+    // and the terminal reader accepts any line that has one (it must keep accepting
+    // unknown fields and a missing `attempt`), so each item would settle `done` with
+    // no result behind it — and `resume` would skip all of them.
+    if let (false, Some(input)) = (object_out, &input_local) {
+        for results in [a.out.clone(), sibling(&a.out, ".dead.jsonl")] {
+            if same_path(input, &results) {
+                return Err(ForgeError::Config(format!(
+                    "--input and the results to recover are the same file ({}) — its \
+                     request lines would be read as results and every item marked \
+                     done with nothing behind it. --out names the lost run's results, \
+                     not its input.",
+                    results.display(),
+                ))
+                .into());
+            }
+        }
+    }
+
+    // Open the surviving results FIRST — before the checkpoint file is so much as
+    // created. Everything that can refuse this rebuild for a reason outside the
+    // checkpoint (results that are not there, an ambiguous prefix, a checkpoint name
+    // that would split an object-store job) refuses here, so a refused rebuild leaves
+    // the directory exactly as it found it. `SqliteQueue::open` creates the DB, which
+    // is why it comes second and not first.
+    let mut recovered = if object_out {
+        open_object_reader(&out, &object_job_id(&a.checkpoint)).await?
+    } else {
+        // Neither results file there at all is a mistyped `--out`, far more often than
+        // it is a run whose results were lost too — and the two want opposite
+        // commands. Left to run, this would recover nothing, leave the whole input
+        // pending, and hand back a checkpoint indistinguishable from a fresh `run`'s:
+        // the operator would pay the full bill believing they had avoided it. The
+        // object-store path refuses the same mistake through `objstore_open_run`.
+        let dead = sibling(&a.out, ".dead.jsonl");
+        if !a.out.exists() && !dead.exists() {
+            return Err(ForgeError::Config(format!(
+                "no results to rebuild from: neither {} nor {} exists. Check --out \
+                 against the lost run's results path. If the results really are gone \
+                 too, there is nothing to recover and `forge run` is the command.",
+                a.out.display(),
+                dead.display(),
+            ))
+            .into());
+        }
+        Recovered::Local(Box::new(forge_store::JsonlTerminalReader::new(&a.out)))
+    };
+
+    // The first page, still before anything is created. An *existence* check cannot
+    // see an empty store: a zero-byte `--out`, a file of nothing but blank lines, or a
+    // prefix holding only strays all pass it. Left to run, that rebuild recovers
+    // nothing, leaves every item pending, and hands back a checkpoint indistinguishable
+    // from a fresh `run`'s — so the operator pays the entire bill believing they had
+    // avoided it, which is the one outcome this command exists to prevent. Refusing is
+    // `Usage`, not `Complete`, because the likeliest cause is the wrong `--out`.
+    //
+    // A dead-letter-only store is NOT empty: the reader advances to the dead leg inside
+    // this same call, so a run that only ever dead-lettered still rebuilds.
+    let first = match &mut recovered {
+        Recovered::Local(r) => first_page(r.as_mut(), batch).await?,
+        #[cfg(feature = "object_store")]
+        Recovered::Object(r) => first_page(r.as_mut(), batch).await?,
+    };
+    if first.is_empty() {
+        return Err(ForgeError::Config(format!(
+            "{out} holds no terminal results — there is nothing to rebuild from. A \
+             results file that exists but is empty (or holds only blank or unparseable \
+             lines) usually means --out names the wrong path, or the run died before \
+             its first result landed. If the results really are gone, `forge run` is \
+             the command."
+        ))
+        .into());
+    }
+
+    // Refuse a checkpoint that is already there. Settling into a live queue would mean
+    // deciding the fate of rows a running coordinator holds leases on, and settling
+    // into a *finished* one would silently re-derive state that is already
+    // authoritative. Both are the operator's call to make explicitly, so this says
+    // what it found and what to do instead.
+    //
+    // Counted through a READ-ONLY peek, never `SqliteQueue::open`: that applies the
+    // schema, migrates, stamps a version and switches the journal mode, so refusing
+    // through it would rewrite the very file this refusal promises to leave alone —
+    // an old checkpoint would come out migrated, and a stray non-forge file at the
+    // path would get a schema written into it.
+    // A journal left beside the target by the lost checkpoint. SQLite pairs `-wal` and
+    // `-shm` with a database by file name alone, so the first `resume` of the rebuilt
+    // file would replay the old run's frames into it. Refused rather than deleted:
+    // whether that journal is stale is the operator's to confirm.
+    for suffix in ["-wal", "-shm"] {
+        let journal = sibling(&a.checkpoint, suffix);
+        // (With the checkpoint itself present this is a live run, refused just below.)
+        if journal.exists() && !a.checkpoint.exists() {
+            return Err(ForgeError::Config(format!(
+                "{} is still there from the checkpoint that used to be at {}. SQLite \
+                 would attach it to the rebuilt checkpoint and replay the old run's \
+                 pages into it. Once sure no process has that checkpoint open, delete \
+                 it (and its partner, if any) and rebuild again.",
+                journal.display(),
+                a.checkpoint.display(),
+            ))
+            .into());
+        }
+    }
+
+    if a.checkpoint.exists() {
+        let found = match forge_queue::peek_counts(&a.checkpoint)? {
+            Some(c) => format!(
+                "holding {} items ({} pending, {} leased, {} done, {} dead)",
+                c.total(),
+                c.pending,
+                c.leased,
+                c.done,
+                c.dead,
+            ),
+            None => "and is not a forge checkpoint this can read".to_string(),
+        };
+        return Err(ForgeError::Config(format!(
+            "{} already exists, {found} — `rebuild` only ever writes a fresh \
+             checkpoint, and will not overwrite one, so it was left exactly as it \
+             was. If this run is still live, use `forge resume`. If this is the stale \
+             checkpoint you meant to replace, move it aside and rebuild to that path.",
+            a.checkpoint.display(),
+        ))
+        .into());
+    }
+
+    // Build into a scratch file beside the target and publish only once every page has
+    // settled, because a *partly* settled checkpoint is worse than none at all: it
+    // holds every hydrated row but only some of the terminal ones, so the rebuild that
+    // follows refuses it (it has items) while a `resume` of it would re-run items whose
+    // results are sitting in the store — the exact double bill this command exists to
+    // stop, reintroduced by its own failure path.
+    //
+    // Creating the scratch file exclusively is also what keeps two rebuilds off one
+    // checkpoint. The old emptiness check could not: two rebuilds can both read zero
+    // items from the same new file before either ingests, and each would then hydrate
+    // its own input into the one queue while the job row kept only the last writer's
+    // output path. `create_new` is a single atomic syscall, so exactly one wins.
+    let mut scratch = BuildScratch::take(build_path.clone())?;
+
+    let queue = SqliteQueue::open(&build_path)?;
+
+    // Record the same job metadata `run` would, so the `resume` that follows reuses
+    // this output path and fleet width instead of needing them spelled out again.
+    let concurrency = a.concurrency.unwrap_or(DEFAULT_CONCURRENCY);
+    queue
+        .record_job(&input_raw, &out, concurrency.recorded())
+        .context("recording job metadata")?;
+
+    let stats = ingest_any(&queue, &a.input, &staged_rejects)
+        .await
+        .context("ingesting input JSONL")?;
+    tracing::info!(
+        lines = stats.lines_read,
+        hydrated = stats.hydrated,
+        rejected = stats.rejected,
+        "hydrated a fresh checkpoint from the input"
+    );
+
+    let (settled, unreadable) = match &mut recovered {
+        Recovered::Local(r) => {
+            let rep = settle_from(&queue, r.as_mut(), batch, first).await?;
+            (rep, r.lines_unreadable())
+        }
+        #[cfg(feature = "object_store")]
+        Recovered::Object(r) => {
+            let rep = settle_from(&queue, r.as_mut(), batch, first).await?;
+            (rep, r.objects_skipped())
+        }
+    };
+
+    let after = queue.counts().await.context("reading queue counts")?;
+
+    // Results were there (the first page proved it) but not one belongs to this
+    // input: every row is still pending. Published, that checkpoint is a fresh `run`'s
+    // in disguise, and the `resume` it invites re-bills the whole input — the outcome
+    // this command exists to prevent. The likeliest cause is the wrong `--input` (or
+    // `--out` naming another job's results), so this is a usage refusal, made before
+    // the publish so the checkpoint path is left as it was found.
+    if settled.done + settled.dead + settled.already_terminal == 0 {
+        return Err(ForgeError::Config(format!(
+            "none of the {} results read from {out} matched a custom_id in {} — \
+             nothing would be recovered, so no checkpoint was written. Check that \
+             --input is the lost run's input and --out its results. If they really \
+             are unrelated, `forge run` is the command.",
+            settled.not_in_queue,
+            a.input.display(),
+        ))
+        .into());
+    }
+
+    // Publish — ordered so that the one step which makes the checkpoint visible is also
+    // the last thing that can fail. Closing the queue first leaves the scratch DB
+    // quiescent (and lets Windows delete it afterwards).
+    drop(queue);
+
+    // 1. `VACUUM INTO` a temporary file inside the scratch area, never the target.
+    //    SQLite documents that an interrupted VACUUM INTO can leave an incomplete
+    //    output file; aimed at the target, a kill -9 at this moment would leave a
+    //    half-written checkpoint at exactly the path this command promises is whole or
+    //    absent. Then fsync it, so the link below never exposes pages still in flight.
+    let publish_tmp = sibling(&build_path, ".publish");
+    forge_queue::snapshot_db(&build_path, &publish_tmp)
+        .context("writing the rebuilt checkpoint")?;
+    std::fs::OpenOptions::new()
+        .write(true) // FlushFileBuffers on Windows needs a writable handle
+        .open(&publish_tmp)
+        .and_then(|f| f.sync_all())
+        .context("syncing the rebuilt checkpoint to disk")?;
+
+    // 2. The reject sidecar, BEFORE the checkpoint. If this fails nothing is published
+    //    yet, and a retry regenerates the same rejects from the same input. Done after,
+    //    a failure here would report an error for a checkpoint already live — a retry
+    //    then refuses it — while the scratch cleanup deleted the rejects. Absent when
+    //    nothing was rejected (the sink opens lazily), hence rename-if-there.
+    //    The final reject file always describes the checkpoint being published: a
+    //    retry whose corrected input rejects nothing must not publish beside an old
+    //    ledger — one a killed attempt moved here just before its link, or one left by
+    //    a checkpoint that was moved aside. A ledger with rejects replaces it anyway.
+    if staged_rejects.exists() {
+        std::fs::rename(&staged_rejects, &reject_path)
+            .with_context(|| format!("moving rejects into place at {}", reject_path.display()))?;
+    } else {
+        match std::fs::remove_file(&reject_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(anyhow::Error::from(e).context(format!(
+                    "removing the stale reject file {}",
+                    reject_path.display()
+                )))
+            }
+        }
+    }
+
+    // 3. The commit point. Nothing fallible follows it.
+    if !publish_no_replace(&publish_tmp, &a.checkpoint)? {
+        scratch.keep = true;
+        return Err(anyhow::anyhow!(
+            "the rebuild finished, but this filesystem would not hard-link {} into \
+             place, and a rename could silently replace a file another process wrote at \
+             {} — so nothing was published. The finished checkpoint is {}: once sure \
+             nothing is at {}, move it there yourself, then delete {} (the claim that \
+             keeps other rebuilds off it). Rejected input lines, if any, are already at {}.",
+            publish_tmp.display(),
+            a.checkpoint.display(),
+            publish_tmp.display(),
+            a.checkpoint.display(),
+            build_path.display(),
+            reject_path.display(),
+        ));
+    }
+    let report = RebuildReport {
+        lines_read: stats.lines_read,
+        hydrated: stats.hydrated,
+        rejected: stats.rejected,
+        recovered_done: settled.done,
+        recovered_dead: settled.dead,
+        already_terminal: settled.already_terminal,
+        not_in_input: settled.not_in_queue,
+        store_records_unreadable: unreadable,
+        pending: after.pending,
+        done: after.done,
+        dead: after.dead,
+        total: after.total(),
+    };
+
+    if settled.not_in_queue > 0 {
+        tracing::warn!(
+            not_in_input = settled.not_in_queue,
+            "the store holds results whose custom_id is not in --input; the usual \
+             causes are the wrong input file or two jobs sharing one result prefix"
+        );
+    }
+    if unreadable > 0 {
+        tracing::warn!(
+            unreadable,
+            "some store records could not be read and were skipped; their items stay \
+             pending and will re-run"
+        );
+    }
+
+    if a.json {
+        println!("{}", serde_json::to_string(&report)?);
+    } else {
+        println!(
+            "hydrated={} recovered_done={} recovered_dead={} not_in_input={} unreadable={}",
+            report.hydrated,
+            report.recovered_done,
+            report.recovered_dead,
+            report.not_in_input,
+            report.store_records_unreadable,
+        );
+        println!(
+            "checkpoint: pending={} done={} dead={} total={}",
+            report.pending, report.done, report.dead, report.total
+        );
+        if report.pending == 0 {
+            println!("nothing left to run: every input id already had a terminal result ✅");
+        } else {
+            // `--workers` is required by `resume` (the fleet is not recorded in the
+            // checkpoint, only its width), so a hint without it parses as a usage
+            // error the moment an operator copies it.
+            println!(
+                "{} items left — run `forge resume --checkpoint {} --workers <the \
+                 fleet, as the original run spelled it>`",
+                report.pending,
+                a.checkpoint.display()
+            );
+        }
+    }
+
+    // The same contract as `verify`: `Incomplete` (2) says work remains and a
+    // `resume` is the correct next step, which is the *expected* outcome of a
+    // rebuild. `Complete` (0) means the lost run had in fact finished.
+    if after.pending > 0 || after.leased > 0 {
+        return Ok(Exit::Incomplete);
+    }
+    if after.dead > 0 {
+        return Ok(Exit::DeadLetters);
+    }
+    Ok(Exit::Complete)
+}
+
+/// The scratch checkpoint a rebuild builds into, removed however the rebuild ends.
+///
+/// Two jobs in one file. It is the **claim** on a checkpoint path — created with
+/// `create_new`, so a second rebuild aimed at the same path loses the race in a single
+/// syscall rather than quietly interleaving its rows. And it is the **staging area**,
+/// so the path the operator asked for only ever receives a finished checkpoint.
+///
+/// `Drop` does the cleanup, which covers the `?` early returns and a panic alike: a
+/// failed rebuild must leave the path as rebuildable as it found it, not littered with
+/// a scratch file that refuses every later attempt. A SIGKILL is the one case it cannot
+/// cover — nothing in-process can — and there the leftover is the honest signal, so the
+/// refusal below names the file and says to remove it.
+struct BuildScratch {
+    path: PathBuf,
+    /// Set when the finished snapshot could not be linked into place: the snapshot
+    /// and the claim then stay, for the operator to finish by hand.
+    keep: bool,
+}
+
+impl BuildScratch {
+    /// The working files beside the claim, other than the claim itself.
+    const SIBLINGS: [&'static str; 4] = ["-wal", "-shm", ".publish", ".reject.jsonl"];
+
+    fn take(path: PathBuf) -> Result<Self, ForgeError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        // Every working file of this path that exists, claim included, for a refusal
+        // to name. A rebuild deletes only files it created: holding the claim does not
+        // prove a sibling is a killed predecessor's leftover rather than something an
+        // operator keeps there (a finished checkpoint saved as `.rebuilding.publish`),
+        // so leftovers are named for the operator to remove, never removed here.
+        let leftovers = |with_claim: bool| -> Vec<String> {
+            let claim = with_claim.then(|| path.clone());
+            claim
+                .into_iter()
+                .chain(Self::SIBLINGS.iter().map(|s| sibling(&path, s)))
+                .filter(|p| p.exists())
+                .map(|p| p.display().to_string())
+                .collect()
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            // Zero bytes is a valid empty SQLite database, so `SqliteQueue::open` is
+            // happy to initialise the schema straight into the file just claimed.
+            Ok(_) => {
+                let found = leftovers(false);
+                if !found.is_empty() {
+                    // The claim is ours — we just created it — so it goes; nothing
+                    // else is touched.
+                    let _ = std::fs::remove_file(&path);
+                    return Err(ForgeError::Config(format!(
+                        "this rebuild's working files are already there: {}. A rebuild \
+                         killed partway through leaves them, and a stale journal or \
+                         publish temp would be adopted by this one, so it will not \
+                         start over them — and it deletes only files it created. Once \
+                         sure they are leftovers (and not a checkpoint you kept there), \
+                         delete them and rebuild again.",
+                        found.join(", "),
+                    )));
+                }
+                Ok(Self { path, keep: false })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(ForgeError::Config(format!(
+                    "{} already exists, so another `forge rebuild` is either running \
+                     against this checkpoint right now or was killed partway through \
+                     one. Wait for it, or — once sure none is running — delete its \
+                     working files ({}) and rebuild again. The checkpoint itself was \
+                     never written, so nothing else needs undoing.",
+                    path.display(),
+                    leftovers(true).join(", "),
+                )))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+impl Drop for BuildScratch {
+    fn drop(&mut self) {
+        // The WAL and shared-memory sidecars too: SQLite normally clears them on a
+        // clean close, but a failure path may not have got that far. And the staged
+        // rejects, which on success have already been renamed out from under this. And
+        // the publish temp — after a successful publish it is a second hard link to the
+        // published checkpoint, so removing it leaves the checkpoint intact.
+        //
+        // The claim file LAST. It is what keeps every other rebuild off these paths;
+        // released first, a second rebuild could claim the path and stage its rejects
+        // in the gap, and this cleanup would then delete that rebuild's sidecar —
+        // leaving it to publish a checkpoint whose rejected lines were never kept.
+        if self.keep {
+            // The snapshot is the only finished copy of this rebuild, and the claim
+            // keeps every other rebuild from clearing it until the operator is done.
+            for suffix in ["-wal", "-shm", ".reject.jsonl"] {
+                let _ = std::fs::remove_file(sibling(&self.path, suffix));
+            }
+            return;
+        }
+        for suffix in ["-wal", "-shm", ".reject.jsonl", ".publish", ""] {
+            let _ = std::fs::remove_file(sibling(&self.path, suffix));
+        }
+    }
+}
+
+/// Make `tmp` visible at `target` in one atomic step that refuses to replace anything.
+///
+/// A hard link, not a rename: `rename` *replaces* an existing destination on POSIX and
+/// on Windows alike, while a link fails with `AlreadyExists`, atomically, on both. The
+/// claim already keeps other rebuilds off this path, so a collision here means
+/// something else wrote a checkpoint while this rebuild ran — and that file is not this
+/// command's to overwrite.
+///
+/// `Ok(false)` means the link could not be made for any other reason (a filesystem
+/// without hard links: some network and FUSE mounts) and **nothing was published**.
+/// There is deliberately no rename fallback: checking that `target` is absent and then
+/// renaming leaves a gap in which another writer's file would be silently replaced, and
+/// the claim only excludes other rebuilds, not other writers. The caller keeps the
+/// snapshot and hands the last step to the operator instead.
+fn publish_no_replace(tmp: &Path, target: &Path) -> anyhow::Result<bool> {
+    match std::fs::hard_link(tmp, target) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(ForgeError::Config(format!(
+                "{} appeared while this rebuild ran, so the rebuilt checkpoint was not \
+                 published over it. Check what wrote it; then move it aside and rebuild \
+                 again.",
+                target.display()
+            ))
+            .into());
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "could not hard-link the rebuilt checkpoint into place");
+            return Ok(false);
+        }
+    }
+    // The new directory entry, durable too. Best effort: there is no portable way to
+    // sync a directory on Windows, and the checkpoint's own bytes were synced already.
+    #[cfg(unix)]
+    {
+        let dir = match target.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    Ok(true)
+}
+
+/// One page off a reader, before any of the rebuild's own files exist.
+async fn first_page<R: forge_core::TerminalReader>(
+    reader: &mut R,
+    batch: usize,
+) -> anyhow::Result<forge_core::TerminalBatch> {
+    reader
+        .next_batch(batch)
+        .await
+        .context("reading terminal results from the store")
+}
+
+/// Drive a [`TerminalReader`](forge_core::TerminalReader) to exhaustion, settling each
+/// page in one transaction. Memory is one page, whatever the run's size.
+///
+/// `first` is the page the caller already pulled to decide whether the store had
+/// anything in it at all; settling restarts from there rather than re-reading it.
+async fn settle_from<R: forge_core::TerminalReader>(
+    queue: &SqliteQueue,
+    reader: &mut R,
+    batch: usize,
+    first: forge_core::TerminalBatch,
+) -> anyhow::Result<forge_queue::SettleReport> {
+    let mut total = forge_queue::SettleReport::default();
+    let mut page = first;
+    loop {
+        // An empty page is the end — a short one is not (a page can straddle the
+        // boundary between the done and dead legs).
+        if page.is_empty() {
+            break;
+        }
+        let rep = queue
+            .settle(&page.done, &page.dead)
+            .await
+            .context("settling recovered results into the checkpoint")?;
+        total.merge(&rep);
+        page = reader
+            .next_batch(batch)
+            .await
+            .context("reading terminal results from the store")?;
+    }
+    Ok(total)
+}
+
+/// The surviving results a rebuild reads, local or remote. One enum so the store can
+/// be opened — and the rebuild refused — before the checkpoint is written to.
+enum Recovered {
+    // Boxed because the two readers differ several-fold in size (a JSONL reader
+    // carries two paths and a buffered line reader; the object one carries an Arc and
+    // a stream), and this enum lives for the whole command either way.
+    Local(Box<forge_store::JsonlTerminalReader>),
+    #[cfg(feature = "object_store")]
+    Object(Box<forge_store::ObjTerminalReader>),
+}
+
+/// Open object-store results for recovery (feature-gated), listing the `done/` and
+/// `dead/` prefixes; no result body is ever fetched.
+///
+/// `expect_job` is the job id the rebuilt checkpoint will derive when the `resume`
+/// that follows writes its results, and it has to be the prefix the surviving ones
+/// are already under. The id comes from the checkpoint's **file stem**, so a rebuild
+/// into `rebuilt.db` would send the rest of the run to `results/rebuilt/` and leave
+/// the job split across two prefixes — after which `cost`, `verify` and `rebuild`
+/// itself all refuse that output as ambiguous. Refused here, before anything is
+/// written, naming the one thing the operator has to change.
+#[cfg(feature = "object_store")]
+async fn open_object_reader(results: &str, expect_job: &str) -> anyhow::Result<Recovered> {
+    let run = forge_store::objstore_open_run(results)
+        .await
+        .context("opening the object-store results")?;
+    if run.job() != expect_job {
+        return Err(ForgeError::Config(format!(
+            "the surviving results are under results/{job}/, but this checkpoint would \
+             make the resume write to results/{expect_job}/ — the object-store job id \
+             is the checkpoint's file name without its extension. Name the rebuilt \
+             checkpoint `{job}.db` (in any directory) so the run stays one job.",
+            job = run.job(),
+        ))
+        .into());
+    }
+    Ok(Recovered::Object(Box::new(run.terminal_reader())))
+}
+
+#[cfg(not(feature = "object_store"))]
+async fn open_object_reader(results: &str, _expect_job: &str) -> anyhow::Result<Recovered> {
+    anyhow::bail!("object-store results ({results}) need `--features object_store`")
+}
+
 /// Machine-readable run report (`forge status --json`). Surfaces the
 /// queue cardinalities plus the observability signals batch users ask for:
 /// a terminal success rate, the retry-cost distribution, and the failure mix.
@@ -1443,6 +2422,11 @@ struct StatusReport {
     total: u64,
     /// `done / (done + dead)` over terminal items; `null` until something is terminal.
     success_rate: Option<f64>,
+    /// Items finished per second over the last few minutes; `null` when no run is
+    /// working on this checkpoint, or none has finished yet.
+    items_per_sec: Option<f64>,
+    /// Seconds until the rest is finished at that speed.
+    eta_secs: Option<u64>,
     /// Terminal items that needed more than one attempt (the retry-cost headline).
     retried: u64,
     /// `attempts → count` over terminal items (done + dead-letter).
@@ -1482,7 +2466,53 @@ fn prometheus(r: &StatusReport) -> String {
         let _ = writeln!(s, "# TYPE forge_success_rate gauge");
         let _ = writeln!(s, "forge_success_rate {rate}");
     }
+    if let Some(speed) = r.items_per_sec {
+        let _ = writeln!(
+            s,
+            "# HELP forge_items_per_second Items finished per second, lately."
+        );
+        let _ = writeln!(s, "# TYPE forge_items_per_second gauge");
+        let _ = writeln!(s, "forge_items_per_second {speed}");
+    }
+    if let Some(eta) = r.eta_secs {
+        let _ = writeln!(s, "# HELP forge_eta_seconds Projected time to finish.");
+        let _ = writeln!(s, "# TYPE forge_eta_seconds gauge");
+        let _ = writeln!(s, "forge_eta_seconds {eta}");
+    }
     s
+}
+
+/// `2d3h`, `2h14m`, `14m`, `45s`: as much of a projection as is worth reading.
+fn duration_text(secs: u64) -> String {
+    let (d, h, m) = (secs / 86_400, secs / 3_600 % 24, secs / 60 % 60);
+    match (d, h, m) {
+        (0, 0, 0) => format!("{secs}s"),
+        (0, 0, _) => format!("{m}m"),
+        (0, _, _) => format!("{h}h{m}m"),
+        _ => format!("{d}d{h}h"),
+    }
+}
+
+async fn cmd_fleet(a: FleetArgs) -> anyhow::Result<Exit> {
+    let mut workers = Vec::with_capacity(a.workers.len());
+    for (i, entry) in a.workers.iter().enumerate() {
+        let spec = a
+            .concurrency
+            .apply(worker_spec(i, entry, a.engine, EndpointKind::Chat)?);
+        let url = spec.shown_url();
+        workers.push(HttpWorker::new(spec).with_context(|| format!("building worker {url}"))?);
+    }
+    let report = fleet::inspect(workers).await;
+    if a.json {
+        println!("{}", serde_json::to_string(&report)?);
+    } else {
+        print!("{}", report.text());
+    }
+    Ok(if report.all_usable() {
+        Exit::Complete
+    } else {
+        Exit::Failed
+    })
 }
 
 async fn cmd_status(a: StatusArgs) -> anyhow::Result<()> {
@@ -1496,9 +2526,10 @@ async fn cmd_status(a: StatusArgs) -> anyhow::Result<()> {
         .failure_breakdown()
         .await
         .context("reading failure breakdown")?;
+    let items_per_sec = queue.items_per_sec().await;
 
     let terminal = c.done + c.dead;
-    let success_rate = (terminal > 0).then(|| c.done as f64 / terminal as f64);
+    let success_rate = (terminal > 0).then_some(c.done as f64 / terminal as f64);
     let retried: u64 = hist
         .iter()
         .filter(|(att, _)| *att > 1)
@@ -1514,6 +2545,8 @@ async fn cmd_status(a: StatusArgs) -> anyhow::Result<()> {
         dead: c.dead,
         total: c.total(),
         success_rate,
+        items_per_sec,
+        eta_secs: items_per_sec.and_then(|speed| c.eta_secs(speed)),
         retried,
         attempts_histogram,
         failure_reasons,
@@ -1538,6 +2571,12 @@ async fn cmd_status(a: StatusArgs) -> anyhow::Result<()> {
             rate,
             report.retried,
         );
+        if let Some(speed) = report.items_per_sec {
+            print!(" items_per_sec={speed:.1}");
+        }
+        if let Some(eta) = report.eta_secs {
+            print!(" eta={}", duration_text(eta));
+        }
         if !report.failure_reasons.is_empty() {
             let parts: Vec<String> = report
                 .failure_reasons
@@ -1829,34 +2868,161 @@ fn pct(part: u64, whole: u64) -> f64 {
     }
 }
 
+/// `s` with nothing in it that acts on a terminal: an engine chooses its model names, and
+/// a line break or an escape sequence in one could rewrite the lines around it.
+fn inert(s: &str) -> String {
+    let acts = |c: char| {
+        // The second group reorders the text after it.
+        c.is_control()
+            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    s.chars().fold(String::new(), |mut out, c| {
+        if acts(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+        out
+    })
+}
+
+/// `rows` padded into columns, `right` naming those aligned to the right.
+fn table(rows: &[Vec<String>], right: impl Fn(usize) -> bool) -> Vec<String> {
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| row.iter().map(|cell| inert(cell)).collect())
+        .collect();
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let width = |c: usize| {
+        let cells = rows.iter().filter_map(|r| r.get(c));
+        cells.map(|s| s.chars().count()).max().unwrap_or(0)
+    };
+    let widths: Vec<usize> = (0..columns).map(width).collect();
+    rows.iter()
+        .map(|row| {
+            let cells: Vec<String> = row
+                .iter()
+                .enumerate()
+                .map(|(c, cell)| match (right(c), widths[c]) {
+                    (true, w) => format!("{cell:>w$}"),
+                    (false, w) => format!("{cell:<w$}"),
+                })
+                .collect();
+            cells.join("  ").trim_end().to_string()
+        })
+        .collect()
+}
+
+/// `forge cost --json`: the report, and with `--by`, its lines.
+#[derive(serde::Serialize)]
+struct CostJson {
+    #[serde(flatten)]
+    report: CostReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by: Option<CostBy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lines: Option<Vec<CostLine>>,
+}
+
+/// One line of `forge cost --by`.
+#[derive(serde::Serialize)]
+struct CostLine {
+    /// `null` for results that do not say.
+    name: Option<String>,
+    #[serde(flatten)]
+    report: CostReport,
+}
+
+/// The split as lines, most tokens first. The GPU spend is left out of them: it is one
+/// figure for the whole run, and dividing it by tokens would be a guess.
+fn cost_lines(split: BTreeMap<String, UsageTotals>, prices: CostInputs) -> Vec<CostLine> {
+    let prices = CostInputs {
+        gpu_cost_usd: None,
+        ..prices
+    };
+    let mut lines: Vec<CostLine> = split
+        .into_iter()
+        .map(|(name, totals)| CostLine {
+            name: (!name.is_empty()).then_some(name),
+            report: compute_cost(totals, prices),
+        })
+        .collect();
+    lines.sort_by_key(|l| std::cmp::Reverse(l.report.total_tokens));
+    lines
+}
+
+fn cost_table(by: CostBy, lines: &[CostLine], total_tokens: u64) -> Vec<String> {
+    let name = match by {
+        CostBy::Model => "MODEL",
+        CostBy::Worker => "WORKER",
+    };
+    let mut rows = vec![[name, "ITEMS", "PROMPT", "COMPLETION", "TOKENS", "SHARE"]
+        .map(str::to_string)
+        .to_vec()];
+    let priced = lines.iter().any(|l| l.report.online_cost_usd.is_some());
+    if priced {
+        rows[0].push("ONLINE".into());
+    }
+    for l in lines {
+        let r = &l.report;
+        let mut row = vec![
+            l.name.clone().unwrap_or_else(|| "(not stated)".into()),
+            r.items.to_string(),
+            r.prompt_tokens.to_string(),
+            r.completion_tokens.to_string(),
+            r.total_tokens.to_string(),
+            format!("{:.1}%", pct(r.total_tokens, total_tokens)),
+        ];
+        if let Some(online) = r.online_cost_usd {
+            row.push(format!("${online:.4}"));
+        }
+        rows.push(row);
+    }
+    table(&rows, |column| column > 0)
+}
+
 async fn cmd_cost(a: CostArgs) -> anyhow::Result<()> {
     let results = a.results.to_string_lossy().into_owned();
     let object_results = is_object_url(&results);
     ensure_object_store_build(&results, object_results)?;
-    let totals = if object_results {
-        object_sum_usage(&results).await?
+    let (totals, split) = if object_results {
+        object_sum_usage(&results, a.by.is_some()).await?
     } else {
-        forge_store::sum_usage(&a.results)
-            .await
-            .context("summing token usage from results")?
+        let read = if a.by.is_some() {
+            forge_store::split_usage(&a.results).await
+        } else {
+            let totals = forge_store::sum_usage(&a.results).await;
+            totals.map(|t| (t, UsageSplit::default()))
+        };
+        read.context("summing token usage from results")?
     };
     // Prefer an explicit total; otherwise derive it from spot rate × hours × GPUs.
     let gpu_cost_usd = a.gpu_cost.or(match (a.gpu_usd_per_hour, a.gpu_hours) {
         (Some(rate), Some(hours)) => Some(rate * hours * a.gpus),
         _ => None,
     });
-    let report = compute_cost(
-        totals,
-        CostInputs {
-            gpu_cost_usd,
-            online_per_mtok_input: a.online_per_mtok_input,
-            online_per_mtok_output: a.online_per_mtok_output,
-            online_per_mtok_cached_input: a.online_per_mtok_cached_input,
-        },
-    );
+    let inputs = CostInputs {
+        gpu_cost_usd,
+        online_per_mtok_input: a.online_per_mtok_input,
+        online_per_mtok_output: a.online_per_mtok_output,
+        online_per_mtok_cached_input: a.online_per_mtok_cached_input,
+    };
+    let report = compute_cost(totals, inputs);
+    let lines = a.by.map(|by| {
+        let split = match by {
+            CostBy::Model => split.by_model,
+            CostBy::Worker => split.by_worker,
+        };
+        cost_lines(split, inputs)
+    });
 
     if a.json {
-        println!("{}", serde_json::to_string(&report)?);
+        let json = CostJson {
+            report,
+            by: a.by,
+            lines,
+        };
+        println!("{}", serde_json::to_string(&json)?);
         return Ok(());
     }
 
@@ -1893,6 +3059,12 @@ async fn cmd_cost(a: CostArgs) -> anyhow::Result<()> {
             "(pass --gpu-cost (or --gpu-usd-per-hour --gpu-hours) and \
              --online-per-mtok-input for the cost-arbitrage figures)"
         );
+    }
+    if let Some((by, lines)) = a.by.zip(lines) {
+        println!();
+        for line in cost_table(by, &lines, report.total_tokens) {
+            println!("{line}");
+        }
     }
     Ok(())
 }
@@ -2040,7 +3212,11 @@ mod tests {
         let q = SqliteQueue::open_in_memory().unwrap();
 
         // Older checkpoint (no recorded value): flag wins, else the loud default.
-        assert_eq!(resolve_resume_concurrency(&q, Some(4)).unwrap(), 4);
+        let cap = Concurrency::Cap;
+        assert_eq!(
+            resolve_resume_concurrency(&q, Some(cap(4))).unwrap(),
+            cap(4)
+        );
         assert_eq!(
             resolve_resume_concurrency(&q, None).unwrap(),
             DEFAULT_CONCURRENCY
@@ -2048,8 +3224,29 @@ mod tests {
 
         // A run recorded its fleet config: a bare resume reuses it...
         q.record_job("in.jsonl", "out.jsonl", 8).unwrap();
-        assert_eq!(resolve_resume_concurrency(&q, None).unwrap(), 8);
+        assert_eq!(resolve_resume_concurrency(&q, None).unwrap(), cap(8));
         // ...and an explicit flag still wins (fleet may have changed), warned.
-        assert_eq!(resolve_resume_concurrency(&q, Some(16)).unwrap(), 16);
+        assert_eq!(
+            resolve_resume_concurrency(&q, Some(cap(16))).unwrap(),
+            cap(16)
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_remembers_auto_and_never_mistakes_a_cap_for_it() {
+        let q = SqliteQueue::open_in_memory().unwrap();
+        for (given, resumed) in [
+            ("auto", Concurrency::Auto),
+            ("AUTO", Concurrency::Auto),
+            ("12", Concurrency::Cap(12)),
+            ("0", Concurrency::Cap(1)), // what a cap of 0 has always run as
+        ] {
+            let given: Concurrency = given.parse().unwrap();
+            q.record_job("in.jsonl", "out.jsonl", given.recorded())
+                .unwrap();
+            assert_eq!(resolve_resume_concurrency(&q, None).unwrap(), resumed);
+        }
+        assert!("many".parse::<Concurrency>().is_err());
+        assert!("-1".parse::<Concurrency>().is_err());
     }
 }

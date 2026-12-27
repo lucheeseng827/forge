@@ -131,6 +131,11 @@ impl Default for AgentConfig {
     }
 }
 
+/// How many leases an item may lose to an engine that failed under it before the agent
+/// stops handing it back and reports it dead. The same bound, for the same reason, as
+/// `RunConfig::retry` in push mode: by then the item is the likelier culprit.
+const MAX_LEASES: u32 = 5;
+
 /// What the run loop did, for logging / the (later) control plane.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AgentStats {
@@ -138,6 +143,9 @@ pub struct AgentStats {
     pub processed: usize,
     /// Of those, terminal failures.
     pub dead_lettered: usize,
+    /// Items not posted because this box's **engine** failed under them. Their leases
+    /// expire and the coordinator re-queues them; not counted in `processed`.
+    pub returned: usize,
     /// Empty pulls observed.
     pub idle_polls: usize,
     /// Did the loop exit because the [`Drain`] latch fired?
@@ -335,11 +343,34 @@ pub async fn run_agent(
                 let item = wire_to_item(&w);
                 let result = match worker.submit(&item).await {
                     Ok(r) => r,
+                    // This box's engine died, which says nothing about the item. Report
+                    // nothing: the lease expires and another box gets it. Posting a dead
+                    // letter here is how one dead GPU used to quarantine good work, for
+                    // as long as there was a queue to pull from.
+                    Err(ForgeError::WorkerUnavailable {
+                        reason: why,
+                        item_sent,
+                    }) if !item_sent || item.attempts < MAX_LEASES => {
+                        tracing::debug!(custom_id = %item.custom_id, error = %why,
+                            "engine unavailable; leaving the item to its lease");
+                        return Ok(None);
+                    }
+                    // Worded as push mode words it, so one `requeue --reason` finds both.
+                    Err(ForgeError::WorkerUnavailable { reason, item_sent }) => {
+                        let e = ForgeError::WorkerUnavailable {
+                            reason: format!(
+                                "gave up after {} lease(s), each on a worker that failed: {reason}",
+                                item.attempts
+                            ),
+                            item_sent,
+                        };
+                        ItemResult::failed(&item, &cfg.worker_id, &e)
+                    }
                     Err(e) => ItemResult::failed(&item, &cfg.worker_id, &e),
                 };
                 let post = result_to_post(&cfg.worker_id, w.lease_generation, &result);
                 let dead = matches!(post.outcome, WireOutcome::DeadLetter { .. });
-                coord.post(&post).await.map(|()| dead)
+                coord.post(&post).await.map(|()| Some(dead))
             })
             .buffer_unordered(cfg.max_lease.max(1) as usize)
             .collect::<Vec<_>>()
@@ -348,10 +379,12 @@ pub async fn run_agent(
         for outcome in batch {
             // A failed post is a transport error — surface it (the items stay leased
             // and will be re-queued by expiry; we don't silently drop work).
-            let dead = outcome?;
-            stats.processed += 1;
-            if dead {
-                stats.dead_lettered += 1;
+            match outcome? {
+                Some(dead) => {
+                    stats.processed += 1;
+                    stats.dead_lettered += usize::from(dead);
+                }
+                None => stats.returned += 1,
             }
         }
     }
@@ -659,6 +692,137 @@ mod tests {
             6,
             "the rest stay leased for lease-expiry re-queue, not lost"
         );
+    }
+
+    /// An engine that dies under the first item it is given. It stays dead until
+    /// `restarted` says it is back, and then works.
+    struct DyingWorker {
+        spec: WorkerSpec,
+        ready: AtomicBool,
+        restarted: AtomicBool,
+    }
+
+    impl Worker for DyingWorker {
+        fn spec(&self) -> &WorkerSpec {
+            &self.spec
+        }
+        fn is_ready(&self) -> bool {
+            self.ready.load(Ordering::Relaxed)
+        }
+        async fn probe(&self) -> bool {
+            let up = self.restarted.load(Ordering::Relaxed);
+            self.ready.store(up, Ordering::Relaxed);
+            up
+        }
+        async fn submit(&self, item: &Item) -> Result<ItemResult, ForgeError> {
+            if self.restarted.load(Ordering::Relaxed) {
+                return FakeWorker::ok().submit(item).await;
+            }
+            self.ready.store(false, Ordering::Relaxed);
+            Err(ForgeError::WorkerUnavailable {
+                reason: "request error: refused".into(),
+                item_sent: true,
+            })
+        }
+    }
+
+    fn dying() -> DyingWorker {
+        DyingWorker {
+            spec: WorkerSpec::new("gpu1", "http://localhost", forge_core::EndpointKind::Chat),
+            ready: AtomicBool::new(true),
+            restarted: AtomicBool::new(false),
+        }
+    }
+
+    /// Run `check` beside an agent that is expected to outlive it.
+    async fn beside(
+        agent: impl std::future::Future<Output = Result<AgentStats, ForgeError>>,
+        check: impl std::future::Future<Output = ()>,
+    ) {
+        tokio::select! {
+            biased;
+            () = check => {}
+            r = agent => panic!("the agent exited early: {r:?}"),
+        }
+    }
+
+    async fn until(what: &str, cond: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !cond() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dead_engine_stops_the_pulling_and_quarantines_nothing() {
+        // Ten items and an engine that dies on the first grant. The agent used to post
+        // those as dead letters, stay ready, and pull the rest to the same end: one dead
+        // GPU emptied the queue into the dead-letter file.
+        let coord = InProcessCoordinator::with_items((0..10).map(|i| wire(&format!("c{i}"))));
+        let mut c = cfg();
+        c.max_idle_polls = 0;
+        let (worker, drain) = (dying(), Drain::new());
+        beside(run_agent(&c, &coord, &worker, &drain), async {
+            until("the engine to die", || !worker.is_ready()).await;
+            // Long enough for the old behaviour to have drained the queue many times over.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(coord.posts().is_empty(), "no verdict on any item");
+            assert_eq!(
+                coord.remaining_ids().len(),
+                6,
+                "one grant of 4 was in flight when it died; nothing was pulled after"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_agent_goes_back_to_work_when_its_engine_returns() {
+        let coord = InProcessCoordinator::with_items((0..10).map(|i| wire(&format!("c{i}"))));
+        let mut c = cfg();
+        c.max_idle_polls = 0;
+        let (worker, drain) = (dying(), Drain::new());
+        let run = async {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                run_agent(&c, &coord, &worker, &drain),
+            )
+            .await
+            .expect("it must notice the engine is back")
+            .unwrap()
+        };
+        let (stats, ()) = tokio::join!(run, async {
+            until("the engine to die", || !worker.is_ready()).await;
+            worker.restarted.store(true, Ordering::Relaxed);
+        });
+        // The first four are on leases that will expire, which this in-memory coordinator
+        // does not model; the other six were still to be pulled.
+        assert_eq!(
+            (stats.returned, stats.processed, stats.dead_lettered),
+            (4, 6, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_item_that_has_outlived_five_engines_is_reported_dead() {
+        let mut last = wire("poison");
+        last.attempts = MAX_LEASES;
+        let coord = InProcessCoordinator::with_items(std::iter::once(last));
+        let mut c = cfg();
+        c.max_idle_polls = 0;
+        let (worker, drain) = (dying(), Drain::new());
+        let run = run_agent(&c, &coord, &worker, &drain);
+        let check = async { until("a verdict", || coord.posts().len() == 1).await };
+        // The queue is empty after this one, so the agent may also exit first. Either way.
+        tokio::select! { _ = run => {}, () = check => {} }
+        match &coord.posts()[0].outcome {
+            WireOutcome::DeadLetter { error, .. } => assert!(
+                format!("{error:?}").contains("gave up after 5 lease(s)"),
+                "worded as push mode words it: {error:?}"
+            ),
+            other => panic!("expected a dead letter, got {other:?}"),
+        }
     }
 
     /// A coordinator that is never drained and never has work: the shape of a fleet

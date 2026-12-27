@@ -131,6 +131,22 @@ a thread. Running out then ended the server, though no single request was at fau
 The thread case has no automated test, because a test cannot make the OS refuse a
 thread reliably. The descriptor cases are covered in `forge-cli/tests/hostile_http.rs`.
 
+## #7 — A connection accepted but never served
+
+**Defect.** `TaskPool` handed a new connection to an idle thread whenever it counted
+one. A thread that has been woken for one connection still counts as idle until it gets
+to run, so several connections arriving together could all be queued for the same
+thread. That thread serves one of them until its client hangs up. The others were
+accepted and never read, although nothing limits the number of threads.
+
+A pooling client keeps its connections open, so the wait lasted until some client's idle
+timeout, or the stranded client's own request timeout (120 s for `forge-agent`). A busy
+or small machine makes it likely: with the server on one CPU, 5 of 96 connections to the
+release build of `forge-agent serve` got no answer.
+
+**Fix.** `util/task_pool.rs`: a connection is queued only if an idle thread is left once
+every connection already queued has one. Otherwise it gets a new thread.
+
 ## Not addressed here
 
 - **No socket read timeouts.** A client that connects and sends a partial request
@@ -143,10 +159,9 @@ thread reliably. The descriptor cases are covered in `forge-cli/tests/hostile_ht
 
 ## Verifying
 
-- This crate's own tests, including new ones for #1 and #3:
-  `CARGO_TARGET_DIR=/tmp/tiny cargo test --lib` from this directory. It is excluded
-  from the forge workspace, so it builds as its own root here. Delete the
-  `Cargo.lock` that run leaves behind.
+- This crate's own tests, including new ones for #1, #3 and #7:
+  `cargo test -p tiny_http --lib --locked` from the forge workspace root. It has to be
+  named: the crate is excluded from the workspace, so `--workspace` skips it.
 - End to end against the real binary: `forge-cli/tests/hostile_http.rs`, plus the
   oversized-body case in `forge-agent/tests/cli.rs`. Every test in
   `hostile_http.rs` fails against unpatched 0.12.0. They capture the server's stderr
@@ -155,6 +170,6 @@ thread reliably. The descriptor cases are covered in `forge-cli/tests/hostile_ht
 
 ## Dropping the vendor
 
-When upstream releases fixes for #1 to #6, delete this directory and both
+When upstream releases fixes for #1 to #7, delete this directory and both
 `[patch.crates-io]` entries, then run the regression tests above. They are written
 against behaviour, not this implementation, so they stay valid against any fix.

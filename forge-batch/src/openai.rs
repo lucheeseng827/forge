@@ -19,6 +19,7 @@ pub struct FileObject {
     /// Always `"file"`.
     pub object: String,
     pub bytes: u64,
+    /// Unix time in **seconds**, like every time in these shapes.
     pub created_at: i64,
     pub filename: String,
     /// `"batch"` for an uploaded input; `"batch_output"` / `"batch_error"` for the
@@ -62,7 +63,23 @@ pub struct BatchObject {
     pub in_progress_at: Option<i64>,
     pub completed_at: Option<i64>,
     pub cancelled_at: Option<i64>,
+    /// `created_at` plus `completion_window`. Reported and not enforced: a batch that
+    /// passes it goes on running.
+    pub expires_at: Option<i64>,
     pub request_counts: RequestCounts,
+    /// **forge extension**: when this batch should finish. `null` unless it is
+    /// `in_progress`.
+    pub projection: Option<Projection>,
+}
+
+/// When a batch that is `in_progress` should finish, going by its last few minutes.
+/// Each field is `null` when it cannot be told yet.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Projection {
+    pub requests_per_sec: Option<f64>,
+    pub finishes_at: Option<i64>,
+    /// Whether that is after `expires_at`. Also `true` once `expires_at` has passed.
+    pub misses_window: Option<bool>,
 }
 
 /// The list envelope OpenAI wraps collections in (`GET /v1/files`, `GET /v1/batches`).
@@ -195,6 +212,8 @@ mod tests {
             in_progress_at: Some(101),
             completed_at: None,
             cancelled_at: None,
+            expires_at: None,
+            projection: None,
             request_counts: RequestCounts {
                 total: 3,
                 completed: 1,

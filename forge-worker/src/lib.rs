@@ -11,16 +11,21 @@
 //! TLS is `rustls` (so `https://` engines work and the static-musl build stays
 //! pure-Rust); see the workspace `reqwest` features.
 
+mod pace;
+
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use forge_core::{
     now_ms, EndpointKind, EngineHint, ForgeError, Item, ItemResponse, ItemResult, ResponseCheck,
     RetryPolicy, Worker, WorkerSpec,
 };
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+
+use pace::{EngineLoad, Event, Pace, Reading, Sample};
 
 /// Sentinel stored in [`HttpWorker`]'s cached load when the engine's queue depth is
 /// unknown (no metric endpoint, or the fetch failed). Maps back to `None`.
@@ -34,6 +39,56 @@ type WorkerRateLimiter = governor::DefaultDirectRateLimiter;
 /// Additive increase: grow the effective in-flight cap by 1 after this many
 /// consecutive successes (gentle, TCP-congestion-control style).
 const AIMD_INCREASE_AFTER: usize = 8;
+
+/// Overall bound on one request. Generous, since batch generations can legitimately run
+/// for minutes; an engine that dies is noticed long before this by other means.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How long one health probe may take. Without a bound of its own a probe inherits the
+/// client's request timeout, which is sized for a generation (minutes), so a hung engine
+/// would hold its last known state for that long.
+const PROBE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(5)
+};
+
+/// Looks at an engine's queue per probe, and the pause before each, when a [`Pace`] is
+/// set from them. The pause is also how stale an engine's figures may be before forge
+/// takes a request it has just finished for someone else's. SGLang's can be 15 decode
+/// steps old, but it refreshes them with every request it admits; a longer pause for it
+/// was measured, and only made the window slower to settle.
+const SAMPLES: usize = 3;
+const SAMPLE_GAP: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 100 });
+
+/// The shortest `--probe-secs`. Several batches may probe one endpoint, each in its own
+/// time, and a reading newer than this does for all of them: a [`Pace`] counts readings,
+/// so it would run fast on more.
+const READING_KEEPS: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 1 });
+
+/// How long a health route may go **unanswered** before the engine counts as down. A
+/// refused connection or an error status is an answer and is believed at once; silence
+/// is not, because an engine saturated with work can be slow to answer `/health` and
+/// is the last one that should be written off for it.
+const HEALTH_SILENCE: Duration = Duration::from_secs(10);
+
+/// TCP keepalive on engine connections. A host that vanishes without closing its sockets
+/// (a reclaimed spot box, a pulled cable) sends nothing, ever, so a request in flight to
+/// it would wait out the full request timeout. This notices in about 30 s, at the kernel,
+/// without touching a generation that is merely slow: a live host answers the probe.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+const KEEPALIVE_RETRIES: u32 = 3;
+
+/// What an engine's health route said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Health {
+    Up,
+    /// It refused, reset, or answered an error: evidence, not absence of it.
+    Down,
+    /// No answer inside [`PROBE_TIMEOUT`].
+    Silent,
+}
 
 /// AIMD adaptive in-flight limiter (the §7 backpressure control). Starts at the
 /// declared ceiling and **multiplicatively decreases** on a transient overload
@@ -49,11 +104,16 @@ const AIMD_INCREASE_AFTER: usize = 8;
 struct AimdLimit {
     sem: Arc<Semaphore>,
     inner: Mutex<AimdInner>,
-    ceiling: usize,
     floor: usize,
 }
 
 struct AimdInner {
+    /// Fixed at the declared cap, unless a [`Pace`] moves it.
+    ceiling: usize,
+    /// What congestion cut the cap to, until it has climbed back to the ceiling. Kept
+    /// apart from `effective` because the ceiling can dip below it and return.
+    cut: Option<usize>,
+    /// The lower of the two.
     effective: usize,
     debt: usize,
     streak: usize,
@@ -65,11 +125,12 @@ impl AimdLimit {
         Arc::new(Self {
             sem: Arc::new(Semaphore::new(ceiling)),
             inner: Mutex::new(AimdInner {
+                ceiling,
+                cut: None,
                 effective: ceiling,
                 debt: 0,
                 streak: 0,
             }),
-            ceiling,
             floor: 1,
         })
     }
@@ -95,31 +156,57 @@ impl AimdLimit {
         let mut st = self.inner.lock().unwrap();
         if success {
             st.streak += 1;
-            if st.streak >= AIMD_INCREASE_AFTER && st.debt == 0 && st.effective < self.ceiling {
+            if st.streak >= AIMD_INCREASE_AFTER && st.debt == 0 && st.effective < st.ceiling {
                 st.effective += 1;
+                st.cut = (st.effective < st.ceiling).then_some(st.effective);
                 st.streak = 0;
                 self.sem.add_permits(1);
             }
         } else {
             st.streak = 0;
-            let target = (st.effective / 2).max(self.floor);
-            st.debt += st.effective - target;
-            st.effective = target;
-            // Forget as many free permits as we can now; the rest are paid as
-            // in-flight permits return (AimdPermit::drop).
-            while st.debt > 0 {
-                match self.sem.try_acquire() {
-                    Ok(p) => {
-                        p.forget();
-                        st.debt -= 1;
-                    }
-                    Err(_) => break,
-                }
+            if st.effective > self.floor {
+                let target = (st.effective / 2).max(self.floor);
+                st.cut = Some(target);
+                self.shrink(&mut st, target);
             }
         }
     }
 
-    #[cfg(test)]
+    /// Move the ceiling, and the cap with it up to where congestion has cut it. From there
+    /// it climbs as it always does.
+    fn set_ceiling(&self, ceiling: usize) {
+        let mut st = self.inner.lock().unwrap();
+        st.ceiling = ceiling.max(self.floor);
+        let target = st.cut.map_or(st.ceiling, |cut| cut.min(st.ceiling));
+        if target < st.effective {
+            self.shrink(&mut st, target);
+        } else {
+            let more = target - st.effective;
+            st.effective = target;
+            // Permits still owed are let off before new ones are made.
+            let let_off = more.min(st.debt);
+            st.debt -= let_off;
+            self.sem.add_permits(more - let_off);
+        }
+    }
+
+    fn shrink(&self, st: &mut AimdInner, target: usize) {
+        st.debt += st.effective - target;
+        st.effective = target;
+        // Forget as many free permits as we can now; the rest are paid as
+        // in-flight permits return (AimdPermit::drop).
+        while st.debt > 0 {
+            match self.sem.try_acquire() {
+                Ok(p) => {
+                    p.forget();
+                    st.debt -= 1;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// The cap in force right now, somewhere in `[floor, ceiling]`.
     fn effective(&self) -> usize {
         self.inner.lock().unwrap().effective
     }
@@ -150,6 +237,82 @@ impl Drop for AimdPermit {
     }
 }
 
+/// A [`Pace`], and when it was last given a reading and what that saw. Locked for as long
+/// as a reading takes: it empties the peaks in [`OnWire`], so two at once would each miss
+/// requests the other had counted, and take them for someone else's.
+struct Paced {
+    pace: Pace,
+    last: Option<(Instant, Option<EngineLoad>)>,
+}
+
+/// What forge has in the engine at this moment. Not the limiter's count: a request keeps
+/// its permit while it backs off or waits out a cooldown, when the engine knows nothing
+/// of it.
+#[derive(Default)]
+struct OnWire(Mutex<WireCount>);
+
+#[derive(Default)]
+struct WireCount {
+    items: usize,
+    seqs: usize,
+    /// The most of each since they were last asked for.
+    peak_items: usize,
+    peak_seqs: usize,
+}
+
+impl OnWire {
+    fn enter(&self, seqs: usize) -> WireGuard<'_> {
+        let mut n = self.0.lock().unwrap();
+        n.items += 1;
+        n.seqs += seqs;
+        n.peak_items = n.peak_items.max(n.items);
+        n.peak_seqs = n.peak_seqs.max(n.seqs);
+        WireGuard { wire: self, seqs }
+    }
+
+    /// The most items, and the most sequences, at once since this was last asked.
+    fn take_peak(&self) -> (usize, usize) {
+        let mut n = self.0.lock().unwrap();
+        let peak = (n.peak_items, n.peak_seqs);
+        (n.peak_items, n.peak_seqs) = (n.items, n.seqs);
+        peak
+    }
+}
+
+struct WireGuard<'a> {
+    wire: &'a OnWire,
+    seqs: usize,
+}
+
+impl Drop for WireGuard<'_> {
+    fn drop(&mut self) {
+        let mut n = self.wire.0.lock().unwrap();
+        n.items -= 1;
+        n.seqs -= self.seqs;
+    }
+}
+
+/// How many sequences an engine makes of one request: `n` completions for each prompt.
+/// Its queue counts these, so forge has to as well to recognise its own.
+fn sequences(kind: EndpointKind, body: &serde_json::Value) -> usize {
+    let inputs = match kind {
+        EndpointKind::Completions => &body["prompt"],
+        EndpointKind::Embeddings => &body["input"],
+        EndpointKind::Chat | EndpointKind::Messages => &serde_json::Value::Null,
+    };
+    let prompts = match inputs.as_array() {
+        // A list of numbers is one prompt, already tokenized.
+        Some(list) if list.first().is_some_and(|p| !p.is_number()) => list.len(),
+        _ => 1,
+    };
+    let n = match kind {
+        EndpointKind::Chat | EndpointKind::Completions => body["n"].as_u64().unwrap_or(1),
+        EndpointKind::Embeddings | EndpointKind::Messages => 1,
+    };
+    // An absurd `n` is the engine's to refuse; here it only must not overflow.
+    prompts * n.clamp(1, 1 << 16) as usize
+}
+
 /// A worker bound to one OpenAI-compatible endpoint.
 #[derive(Clone)]
 pub struct HttpWorker {
@@ -158,12 +321,29 @@ pub struct HttpWorker {
     /// AIMD-adaptive in-flight limiter, ceilinged at `spec.concurrency_limit`
     /// (= the engine's own `max-num-seqs` / `--max-running-requests` / `--parallel`).
     inflight: Arc<AimdLimit>,
-    /// Cached readiness; updated by [`Worker::probe`]. Optimistic at start so a run
-    /// can begin before the first probe lands.
+    /// Cached readiness; updated by [`Worker::probe`], and cleared the moment a request
+    /// finds the endpoint dead. Optimistic at start so a run can begin before the first
+    /// probe lands.
     ready: Arc<AtomicBool>,
+    /// Epoch-ms start of the first unanswered health probe in the current run of them;
+    /// zero when the last probe was answered. See [`HEALTH_SILENCE`].
+    silent_since_ms: Arc<AtomicI64>,
+    /// Epoch-ms start of the last health probe the endpoint answered well. The start and
+    /// not the end, so it can be compared with the moment a request failed: only a probe
+    /// begun after that says anything about it.
+    alive_at_ms: Arc<AtomicI64>,
+    /// Held while one request checks whether the endpoint is dead. When a box dies its
+    /// whole window fails at once; one of those requests asks, the rest wait for the
+    /// answer instead of sending a few hundred probes of their own.
+    verify: Arc<AsyncMutex<()>>,
     /// Cached engine queue depth for **load-aware dispatch** (B3); `LOAD_UNKNOWN`
     /// until/unless a probe reads the engine's metric. Lower = less loaded.
     load: Arc<AtomicU32>,
+    /// Sets the limiter's ceiling from the engine's queue, when the spec asks for that.
+    pace: Option<Arc<tokio::sync::Mutex<Paced>>>,
+    wire: Arc<OnWire>,
+    /// The engine has refused a request for carrying a `priority`, so none is sent.
+    priority_refused: Arc<AtomicBool>,
     /// Optional **global request-rate ceiling** (GCRA). `None` = unlimited. Compiled
     /// only with the `governor` feature; orthogonal to the AIMD concurrency limiter.
     #[cfg(feature = "governor")]
@@ -292,6 +472,10 @@ fn cooldown_from_headers(headers: &reqwest::header::HeaderMap) -> Option<Duratio
 /// every non-alphanumeric byte replaced by `_` — so a worker named `gpu-1` reads
 /// `FORGE_WORKER_API_KEY_GPU_1`.
 fn worker_api_key(worker_id: &str) -> Result<String, std::env::VarError> {
+    std::env::var(worker_api_key_var(worker_id)).or_else(|_| std::env::var("FORGE_WORKER_API_KEY"))
+}
+
+fn worker_api_key_var(worker_id: &str) -> String {
     // BYTES, not chars — `docs/CONFIG.md` documents "every non-alphanumeric byte → `_`",
     // and `chars()` disagreed for any non-ASCII id: `gpué` mapped to `GPU_` where the
     // documented rule gives `GPU__`. An operator following the docs would export a name
@@ -308,8 +492,44 @@ fn worker_api_key(worker_id: &str) -> Result<String, std::env::VarError> {
             }
         })
         .collect();
-    std::env::var(format!("FORGE_WORKER_API_KEY_{suffix}"))
-        .or_else(|_| std::env::var("FORGE_WORKER_API_KEY"))
+    format!("FORGE_WORKER_API_KEY_{suffix}")
+}
+
+/// The keep-alive HTTP client for one endpoint, credentials included. See
+/// [`HttpWorker::new`] for where the key comes from.
+fn build_client(spec: &WorkerSpec) -> Result<reqwest::Client, ForgeError> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Ok(key) = worker_api_key(&spec.worker_id) {
+        if !key.is_empty() && spec.engine_hint.is_hosted() {
+            use reqwest::header::{HeaderName, HeaderValue};
+            let mut put = |name: &'static str, value: String| -> Result<(), ForgeError> {
+                let mut v = HeaderValue::from_str(&value)
+                    .map_err(|e| ForgeError::Worker(format!("bad worker api key: {e}")))?;
+                v.set_sensitive(true); // keep it out of debug/log output
+                headers.insert(HeaderName::from_static(name), v);
+                Ok(())
+            };
+            if spec.engine_hint == forge_core::EngineHint::AnthropicApi {
+                put("x-api-key", key)?;
+                put("anthropic-version", "2023-06-01".to_string())?;
+            } else {
+                put("authorization", format!("Bearer {key}"))?;
+            }
+        }
+    }
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .pool_max_idle_per_host(spec.concurrency_limit.max(1))
+        // Bound stalls: a dead/hung engine must not pin a semaphore permit
+        // forever. `connect_timeout` is tight; the overall request timeout is
+        // generous since batch generations can legitimately run minutes.
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(REQUEST_TIMEOUT)
+        .tcp_keepalive(KEEPALIVE_IDLE)
+        .tcp_keepalive_interval(KEEPALIVE_INTERVAL)
+        .tcp_keepalive_retries(KEEPALIVE_RETRIES)
+        .build()
+        .map_err(w)
 }
 
 impl HttpWorker {
@@ -354,36 +574,13 @@ impl HttpWorker {
     /// endpoint. The global variable remains the fallback, so existing single-provider
     /// setups are untouched.
     pub fn new(spec: WorkerSpec) -> Result<Self, ForgeError> {
-        let mut headers = reqwest::header::HeaderMap::new();
-        if let Ok(key) = worker_api_key(&spec.worker_id) {
-            if !key.is_empty() && spec.engine_hint.is_hosted() {
-                use reqwest::header::{HeaderName, HeaderValue};
-                let mut put = |name: &'static str, value: String| -> Result<(), ForgeError> {
-                    let mut v = HeaderValue::from_str(&value)
-                        .map_err(|e| ForgeError::Worker(format!("bad worker api key: {e}")))?;
-                    v.set_sensitive(true); // keep it out of debug/log output
-                    headers.insert(HeaderName::from_static(name), v);
-                    Ok(())
-                };
-                if spec.engine_hint == forge_core::EngineHint::AnthropicApi {
-                    put("x-api-key", key)?;
-                    put("anthropic-version", "2023-06-01".to_string())?;
-                } else {
-                    put("authorization", format!("Bearer {key}"))?;
-                }
-            }
-        }
-        let client = reqwest::Client::builder()
-            .default_headers(headers)
-            .pool_max_idle_per_host(spec.concurrency_limit.max(1))
-            // Bound stalls: a dead/hung engine must not pin a semaphore permit
-            // forever. `connect_timeout` is tight; the overall request timeout is
-            // generous since batch generations can legitimately run minutes.
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(600))
-            .build()
-            .map_err(w)?;
-        let inflight = AimdLimit::new(spec.concurrency_limit);
+        let client = build_client(&spec)?;
+        let pace = Pace::new(&spec);
+        let inflight = AimdLimit::new(match &pace {
+            Some(p) => p.window(),
+            None if spec.auto_concurrency => pace::AUTO_UNREAD,
+            None => spec.concurrency_limit,
+        });
         // Build the rate limiter from the spec (when the feature is on) before `spec`
         // is moved into the struct.
         #[cfg(feature = "governor")]
@@ -393,7 +590,13 @@ impl HttpWorker {
             client,
             inflight,
             ready: Arc::new(AtomicBool::new(true)),
+            silent_since_ms: Arc::new(AtomicI64::new(0)),
+            alive_at_ms: Arc::new(AtomicI64::new(0)),
+            verify: Arc::new(AsyncMutex::new(())),
             load: Arc::new(AtomicU32::new(LOAD_UNKNOWN)),
+            pace: pace.map(|pace| Arc::new(tokio::sync::Mutex::new(Paced { pace, last: None }))),
+            wire: Arc::default(),
+            priority_refused: Arc::default(),
             #[cfg(feature = "governor")]
             rate,
             cooldown_until_ms: Arc::new(AtomicI64::new(0)),
@@ -425,18 +628,128 @@ impl HttpWorker {
         self
     }
 
+    /// A second handle on the same endpoint for a **different runtime**: its own HTTP
+    /// client, and everything that is a fact about the endpoint — the in-flight limiter,
+    /// readiness, load, cooldown, rate ceiling — shared with this one.
+    ///
+    /// `clone()` is not enough for that. A pooled connection is driven by a task on the
+    /// runtime that opened it, so a clone used from another runtime can pick up a
+    /// connection whose driver died with the first, and fail a request the engine never
+    /// saw.
+    pub fn sibling(&self) -> Result<Self, ForgeError> {
+        Ok(Self {
+            client: build_client(&self.spec)?,
+            ..self.clone()
+        })
+    }
+
     /// Test/manual override of the cached readiness flag.
     pub fn set_ready(&self, ready: bool) {
         self.ready.store(ready, Ordering::Relaxed);
     }
 
-    /// Best-effort fetch of the engine's queue-depth metric (B3). Returns `None` when
-    /// there's no metric endpoint for the engine, the GET fails, or the body doesn't
-    /// parse — the caller maps that to `LOAD_UNKNOWN`. Short-circuited by a tight
+    /// Ask the endpoint whether it is alive.
+    ///
+    /// A hosted API has no health route, so *any* HTTP answer to its base URL counts,
+    /// a 401 or a 404 included: the question is only whether something is there.
+    async fn health(&self) -> Health {
+        let base = self.spec.base_url.trim_end_matches('/');
+        let hosted = self.spec.engine_hint.is_hosted();
+        let url = if hosted {
+            base.to_string()
+        } else {
+            self.spec.server_url(&self.spec.health_path)
+        };
+        match self.client.get(&url).timeout(PROBE_TIMEOUT).send().await {
+            Ok(resp) if hosted || resp.status().is_success() => Health::Up,
+            Ok(_) => Health::Down,
+            Err(e) if e.is_timeout() => Health::Silent,
+            Err(_) => Health::Down,
+        }
+    }
+
+    /// Record a good answer to a health probe that began at `asked_ms`.
+    fn mark_up(&self, asked_ms: i64) {
+        self.alive_at_ms.fetch_max(asked_ms, Ordering::Relaxed);
+        self.silent_since_ms.store(0, Ordering::Relaxed);
+        self.ready.store(true, Ordering::Relaxed);
+    }
+
+    fn mark_down(&self) {
+        self.silent_since_ms.store(0, Ordering::Relaxed);
+        // A depth read while it was alive says nothing about it now.
+        self.load.store(LOAD_UNKNOWN, Ordering::Relaxed);
+        if self.ready.swap(false, Ordering::Relaxed) {
+            tracing::warn!(
+                worker = %self.spec.worker_id,
+                url = %self.spec.shown_url(),
+                "worker is down; its items go back to the queue"
+            );
+        }
+    }
+
+    /// A health probe begun at `asked_ms` went unanswered. Mark the endpoint down if that
+    /// has gone on for [`HEALTH_SILENCE`], or at once if it has never answered at all:
+    /// the benefit of the doubt is for an engine known to work, and one that has never
+    /// been seen is more likely a wrong address. Returns whether it is now down.
+    fn note_silence(&self, asked_ms: i64) -> bool {
+        let since = match self.silent_since_ms.compare_exchange(
+            0,
+            asked_ms,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => asked_ms,
+            Err(earlier) => earlier,
+        };
+        let never_seen = self.alive_at_ms.load(Ordering::Relaxed) == 0;
+        let down = never_seen || now_ms() - since >= HEALTH_SILENCE.as_millis() as i64;
+        if down {
+            self.mark_down();
+        }
+        down
+    }
+
+    /// A request has just failed in a way that could be the endpoint's fault. What does
+    /// the endpoint say?
+    ///
+    /// Asked rather than assumed, because both guesses are wrong somewhere. Calling every
+    /// dropped connection a death benches a healthy engine over one reset; calling none
+    /// of them a death is how good items used to be quarantined against a dead one.
+    ///
+    /// [`Health::Silent`] means undecided: a saturated engine can reset one connection and
+    /// be slow to answer `/health`, so the worker stays in the pool until the silence has
+    /// lasted. It is not a clean bill of health either, so no item is condemned on it.
+    async fn verify(&self) -> Health {
+        let failed_ms = now_ms();
+        let _one_at_a_time = self.verify.lock().await;
+        if !self.is_ready() {
+            return Health::Down;
+        }
+        if self.alive_at_ms.load(Ordering::Relaxed) >= failed_ms {
+            return Health::Up; // another request has asked since this one failed
+        }
+        let asked = now_ms();
+        match self.health().await {
+            Health::Up => {
+                self.mark_up(asked);
+                Health::Up
+            }
+            Health::Down => {
+                self.mark_down();
+                Health::Down
+            }
+            Health::Silent if self.note_silence(asked) => Health::Down,
+            Health::Silent => Health::Silent,
+        }
+    }
+
+    /// Best-effort read of the engine's queue. `None` when there is nothing to read for
+    /// this engine, the GET fails, or the body doesn't parse. Short-circuited by a tight
     /// timeout so a slow metrics endpoint can't stall the probe.
-    async fn fetch_load(&self) -> Option<u32> {
+    async fn fetch_load(&self) -> Option<EngineLoad> {
         let path = self.spec.engine_hint.metrics_path()?;
-        let url = format!("{}{}", self.spec.base_url.trim_end_matches('/'), path);
+        let url = self.spec.server_url(path);
         let resp = self
             .client
             .get(&url)
@@ -450,94 +763,323 @@ impl HttpWorker {
         let body = resp.text().await.ok()?;
         parse_load(self.spec.engine_hint, &body)
     }
+
+    /// Read the engine's queue, and set the window from it where the spec asks for that.
+    /// `health_silent`: it has just left `/health` unanswered.
+    async fn read_engine(&self, health_silent: bool) -> Option<EngineLoad> {
+        let Some(paced) = &self.pace else {
+            return self.fetch_load().await;
+        };
+        let asked = Instant::now();
+        let mut paced = paced.lock().await;
+        if let Some((read, load)) = paced.last {
+            // Another batch's, from a moment ago or from while this one waited.
+            if read + READING_KEEPS > asked {
+                return load;
+            }
+        }
+        let mut peak = self.wire.take_peak().0;
+        let mut samples = Vec::with_capacity(SAMPLES);
+        while samples.len() < SAMPLES {
+            tokio::time::sleep(SAMPLE_GAP).await;
+            let Some(engine) = self.fetch_load().await else {
+                break;
+            };
+            let (items, seqs) = self.wire.take_peak();
+            peak = peak.max(items);
+            samples.push(Sample {
+                engine,
+                items,
+                seqs,
+            });
+        }
+        let latest = samples.last().map(|s| s.engine);
+        let reading = Reading::of(samples, peak);
+        let mut event = paced.pace.next(reading);
+        if health_silent && reading.usual.is_none() {
+            // Two questions unanswered say as much as two readings missed.
+            event = event.or_else(|| paced.pace.next(reading));
+        }
+        let window = paced.pace.window();
+        paced.last = Some((Instant::now(), latest));
+        self.inflight.set_ceiling(window);
+        tracing::debug!(worker = %self.spec.worker_id, window, ?reading, "paced");
+        if let Some(event) = event {
+            self.tell(event, window);
+        }
+        latest
+    }
+
+    fn tell(&self, event: Event, window: usize) {
+        let worker = &self.spec.worker_id;
+        match event {
+            Event::Yielding(others) => tracing::info!(
+                %worker, others, window,
+                "the engine has requests that are not forge's; giving way"
+            ),
+            Event::Resuming => tracing::info!(
+                %worker, window,
+                "only forge's requests are left on the engine; growing back"
+            ),
+            Event::Full(window) => {
+                tracing::info!(%worker, window, "found how many requests the engine runs at once")
+            }
+            Event::Unread => tracing::warn!(
+                %worker, window,
+                path = self.spec.engine_hint.metrics_path(),
+                "cannot read the engine's queue, so --concurrency auto and --yield are \
+                 guessing; is --engine right?"
+            ),
+        }
+    }
+
+    /// The body to send for `item`: its own, with the priority asked for if it has none.
+    fn body_for<'a>(&self, item: &'a Item) -> Cow<'a, serde_json::Value> {
+        let stamp = self
+            .spec
+            .engine_priority
+            .filter(|_| self.spec.engine_hint == EngineHint::Vllm)
+            .filter(|_| !self.priority_refused.load(Ordering::Relaxed));
+        match (stamp, item.body.as_object()) {
+            (Some(priority), Some(own)) if !own.contains_key("priority") => {
+                let mut body = own.clone();
+                body.insert("priority".into(), priority.into());
+                Cow::Owned(body.into())
+            }
+            _ => Cow::Borrowed(&item.body),
+        }
+    }
+
+    /// Ask the endpoint what it is, before giving it any work. Sends no inference, and
+    /// leaves this worker's readiness and load as they were. Its window is then the one a
+    /// run would start with.
+    pub async fn inspect(&self) -> Inspection {
+        let hosted = self.spec.engine_hint.is_hosted();
+        if !hosted {
+            let path = &self.spec.health_path;
+            match self.get(&self.spec.server_url(path)).await {
+                Ok(r) if r.status().is_success() => {}
+                Ok(r) => {
+                    let hint = match r.status() {
+                        reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+                            " (an engine still loading its model does this)".to_string()
+                        }
+                        // A gateway, often. The hosted hints are not asked for their health.
+                        reqwest::StatusCode::NOT_FOUND => format!(
+                            ": if it has no health route, declare it `openai-api:{}`",
+                            self.spec.shown_url()
+                        ),
+                        _ => String::new(),
+                    };
+                    return Inspection::unusable(format!("{path} answered {}{hint}", r.status()));
+                }
+                Err(why) => return Inspection::unusable(why),
+            }
+        }
+        let mut found = Inspection::default();
+        match self.get(&self.spec.server_url("/v1/models")).await {
+            Ok(r) if r.status().is_success() => {
+                let body = r.json::<serde_json::Value>().await.unwrap_or_default();
+                found.engine = engine_of(&body);
+                found.models = model_ids(&body).ok_or_else(|| "/v1/models lists none".into());
+            }
+            // Every item would get the same answer. A 403 from a hosted API may only mean
+            // that this key cannot list models.
+            Ok(r)
+                if r.status() == reqwest::StatusCode::UNAUTHORIZED
+                    || (r.status() == reqwest::StatusCode::FORBIDDEN && !hosted) =>
+            {
+                return Inspection::unusable(self.why_refused(r.status().as_u16()));
+            }
+            // For a hosted API this was the first contact, so being down shows here. An
+            // engine has passed its health check, and may simply not have this route.
+            Err(why) if hosted => return Inspection::unusable(why),
+            Ok(r)
+                if hosted
+                    && r.status().is_server_error()
+                    && r.status() != reqwest::StatusCode::NOT_IMPLEMENTED =>
+            {
+                return Inspection::unusable(format!("/v1/models answered {}", r.status()));
+            }
+            Ok(r) => found.models = Err(format!("/v1/models answered {}", r.status())),
+            Err(why) => found.models = Err(format!("/v1/models: {why}")),
+        }
+        found.queue_depth = self.read_engine(false).await.and_then(depth);
+        found
+    }
+
+    async fn get(&self, url: &str) -> Result<reqwest::Response, String> {
+        let sent = self.client.get(url).timeout(PROBE_TIMEOUT).send().await;
+        sent.map_err(|e| {
+            if e.is_timeout() {
+                return format!("no answer within {} s", PROBE_TIMEOUT.as_secs());
+            }
+            // reqwest's own message stops at "error sending request"; the reason an
+            // operator can act on (refused, no such host, bad certificate) is the root.
+            let mut root: &dyn std::error::Error = &e;
+            while let Some(source) = root.source() {
+                root = source;
+            }
+            root.to_string()
+        })
+    }
+
+    fn why_refused(&self, status: u16) -> String {
+        let own = worker_api_key_var(&self.spec.worker_id);
+        if !self.spec.engine_hint.is_hosted() {
+            return format!(
+                "it wants an API key ({status}), and forge sends one only to the hosted hints: \
+                 declare it `openai-api:{}` and set {own}",
+                self.spec.shown_url()
+            );
+        }
+        match worker_api_key(&self.spec.worker_id) {
+            Ok(k) if !k.is_empty() => {
+                format!(
+                    "it refused the API key ({status}); forge read {own}, then FORGE_WORKER_API_KEY"
+                )
+            }
+            _ => format!("it wants an API key ({status}): set {own} or FORGE_WORKER_API_KEY"),
+        }
+    }
 }
 
-/// Parse the queue-depth metric for `hint` from a raw response body. Pure +
+/// What [`HttpWorker::inspect`] found at an endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inspection {
+    /// Why no item could succeed here. `None` when nothing stands in the way.
+    pub problem: Option<String>,
+    /// The engine it says it is, when it says.
+    pub engine: Option<EngineHint>,
+    /// The model ids it serves, or why they are not known.
+    pub models: Result<Vec<String>, String>,
+    /// Requests waiting in the engine now, where the declared engine has a metric for it.
+    pub queue_depth: Option<u32>,
+}
+
+impl Default for Inspection {
+    fn default() -> Self {
+        Self {
+            problem: None,
+            engine: None,
+            models: Err("not asked".into()),
+            queue_depth: None,
+        }
+    }
+}
+
+impl Inspection {
+    fn unusable(why: String) -> Self {
+        Self {
+            problem: Some(why),
+            ..Self::default()
+        }
+    }
+}
+
+/// The engine named by `owned_by` in a `/v1/models` body. Each of the three writes its
+/// own name there. Anything else (a gateway, a hosted API) is not one forge can name.
+fn engine_of(models: &serde_json::Value) -> Option<EngineHint> {
+    match models["data"][0]["owned_by"].as_str()? {
+        "vllm" => Some(EngineHint::Vllm),
+        "sglang" => Some(EngineHint::Sglang),
+        "llamacpp" => Some(EngineHint::LlamaCpp),
+        _ => None,
+    }
+}
+
+fn model_ids(models: &serde_json::Value) -> Option<Vec<String>> {
+    let ids: Vec<String> = models["data"]
+        .as_array()?
+        .iter()
+        .filter_map(|m| m["id"].as_str().map(str::to_string))
+        .collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// Requests waiting in the engine, or the nearest thing it reports: the busy slots of one
+/// that says nothing about its queue.
+fn depth(load: EngineLoad) -> Option<u32> {
+    load.waiting.or(load.running)
+}
+
+/// Parse what `hint` reports about its queue from a raw response body. Pure +
 /// dependency-free (Prometheus text is hand-scanned; JSON via the existing
 /// `serde_json`), so no new crate touches the lean binary. Best-effort: any shape it
 /// doesn't recognize yields `None` (→ load unknown → round-robin for that worker).
-fn parse_load(hint: EngineHint, body: &str) -> Option<u32> {
+fn parse_load(hint: EngineHint, body: &str) -> Option<EngineLoad> {
+    let json = || serde_json::from_str::<serde_json::Value>(body).ok();
     match hint {
-        EngineHint::Vllm => parse_vllm_waiting(body),
-        EngineHint::LlamaCpp => {
-            parse_llamacpp_busy_slots(&serde_json::from_str::<serde_json::Value>(body).ok()?)
-        }
-        EngineHint::Sglang => {
-            parse_sglang_waiting(&serde_json::from_str::<serde_json::Value>(body).ok()?)
-        }
+        EngineHint::Vllm => parse_vllm(body),
+        EngineHint::LlamaCpp => parse_llamacpp(&json()?),
+        EngineHint::Sglang => parse_sglang(&json()?),
         EngineHint::Router | EngineHint::OpenAiApi | EngineHint::AnthropicApi => None,
     }
 }
 
-/// vLLM `/metrics` (Prometheus text): the gauge `vllm:num_requests_waiting` (the
-/// dispatch-relevant backlog). Skips `#` comment lines and any `{labels}`, takes the
-/// trailing value, rounds to `u32`. A decoy like `vllm:num_requests_running` is
-/// ignored because the metric *name token* must match exactly.
-fn parse_vllm_waiting(metrics_text: &str) -> Option<u32> {
-    const NAME: &str = "vllm:num_requests_waiting";
-    for line in metrics_text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        // A sample line is `name{labels} value [timestamp]`. Take the value as the
-        // field immediately AFTER the name (+ optional `{labels}`) — never the last
-        // field, which may be an optional Prometheus timestamp (`metric 7 171234`).
-        let mut parts = line.split_whitespace();
-        let name_and_labels = parts.next()?;
-        let name = name_and_labels
-            .split_once('{')
-            .map(|(n, _)| n)
-            .unwrap_or(name_and_labels);
-        if name != NAME {
-            continue;
-        }
-        let value = parts.next()?;
-        let n = value.parse::<f64>().ok()?;
-        if n.is_finite() && n >= 0.0 {
-            return Some(n.round() as u32);
-        }
-    }
-    None
+/// vLLM `/metrics` (Prometheus text): two gauges, each with one line per data-parallel
+/// engine behind the endpoint.
+fn parse_vllm(metrics: &str) -> Option<EngineLoad> {
+    Some(EngineLoad {
+        running: sum_gauge(metrics, "vllm:num_requests_running"),
+        waiting: Some(sum_gauge(metrics, "vllm:num_requests_waiting")?),
+        slots: None,
+    })
 }
 
-/// llama.cpp `/slots`: a JSON array of slot objects. Load = count of slots currently
-/// busy (`is_processing == true`, falling back to a non-zero `state` on older builds).
-fn parse_llamacpp_busy_slots(slots: &serde_json::Value) -> Option<u32> {
-    let arr = slots.as_array()?;
-    let busy = arr
-        .iter()
-        .filter(|s| {
-            s.get("is_processing")
-                .and_then(|v| v.as_bool())
-                .unwrap_or_else(|| s.get("state").and_then(|v| v.as_u64()).unwrap_or(0) != 0)
+/// The sum of every sample of the gauge called exactly `name`. `None` when it has none, or
+/// one that is not a count.
+fn sum_gauge(metrics: &str, name: &str) -> Option<u32> {
+    let mut sum = None;
+    for line in metrics.lines() {
+        // `name{labels} value [timestamp]`. A label can hold spaces, so the value is the
+        // first field after the closing brace, and never simply the last on the line.
+        let Some(rest) = line.trim().strip_prefix(name) else {
+            continue;
+        };
+        let value = match rest.strip_prefix('{') {
+            Some(labelled) => labelled.rsplit_once('}')?.1,
+            None if rest.starts_with(char::is_whitespace) => rest,
+            None => continue, // a longer name
+        };
+        let n = value.split_whitespace().next()?.parse::<f64>().ok()?;
+        if !n.is_finite() || n < 0.0 {
+            return None;
+        }
+        sum = Some(sum.unwrap_or(0u32).saturating_add(n.round() as u32));
+    }
+    sum
+}
+
+/// llama.cpp `/slots`: a JSON array of slot objects, busy when `is_processing` (or, on
+/// older builds, when `state` is not zero). What waits for a slot is not in it.
+fn parse_llamacpp(slots: &serde_json::Value) -> Option<EngineLoad> {
+    let slots = slots.as_array()?;
+    let busy = slots.iter().filter(|s| match s["is_processing"].as_bool() {
+        Some(busy) => busy,
+        None => s["state"].as_u64().unwrap_or(0) != 0,
+    });
+    Some(EngineLoad {
+        running: Some(busy.count() as u32),
+        waiting: None,
+        slots: Some(slots.len() as u32),
+    })
+}
+
+/// SGLang `/v1/loads`: one entry per data-parallel rank.
+fn parse_sglang(report: &serde_json::Value) -> Option<EngineLoad> {
+    let ranks = report["loads"].as_array().filter(|r| !r.is_empty())?;
+    let sum = |field: &str| {
+        ranks.iter().try_fold(0u32, |sum, rank| {
+            let n = u32::try_from(rank[field].as_u64()?).ok()?;
+            Some(sum.saturating_add(n))
         })
-        .count();
-    Some(busy as u32)
-}
-
-/// SGLang `/get_server_info`: queue depth under `internal_states[*]` (one per DP
-/// rank), summed; falls back to top-level `waiting_queue_len` / `num_waiting_reqs`.
-fn parse_sglang_waiting(info: &serde_json::Value) -> Option<u32> {
-    let field = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_u64());
-    if let Some(states) = info.get("internal_states").and_then(|v| v.as_array()) {
-        let mut total: u64 = 0;
-        let mut any = false;
-        for st in states {
-            if let Some(n) =
-                field(st, "num_waiting_reqs").or_else(|| field(st, "waiting_queue_len"))
-            {
-                total += n;
-                any = true;
-            }
-        }
-        if any {
-            return Some(total.min(u32::MAX as u64) as u32);
-        }
-    }
-    field(info, "waiting_queue_len")
-        .or_else(|| field(info, "num_waiting_reqs"))
-        .map(|n| n.min(u32::MAX as u64) as u32)
+    };
+    Some(EngineLoad {
+        running: sum("num_running_reqs"),
+        waiting: Some(sum("num_waiting_reqs")?),
+        slots: sum("max_running_requests").filter(|&n| n > 0),
+    })
 }
 
 impl Worker for HttpWorker {
@@ -556,35 +1098,47 @@ impl Worker for HttpWorker {
         }
     }
 
+    fn window(&self) -> usize {
+        self.inflight.effective()
+    }
+
     async fn probe(&self) -> bool {
         // Hosted provider APIs expose no health route: assume ready and let real
-        // responses (429s/errors → AIMD + cooldown) drive behavior instead.
-        if self.spec.engine_hint.is_hosted() {
-            self.ready.store(true, Ordering::Relaxed);
+        // responses (429s/errors → AIMD + cooldown) drive behavior instead. Only one that
+        // a request has already found unreachable is asked anything.
+        if self.spec.engine_hint.is_hosted() && self.is_ready() {
             self.load.store(LOAD_UNKNOWN, Ordering::Relaxed);
             return true;
         }
-        let url = format!(
-            "{}{}",
-            self.spec.base_url.trim_end_matches('/'),
-            self.spec.health_path
-        );
-        let ready = match self.client.get(&url).send().await {
-            Ok(resp) => resp.status().is_success(),
-            Err(_) => false,
-        };
-        self.ready.store(ready, Ordering::Relaxed);
-        // Best-effort load refresh for B3 dispatch bias — strictly a side channel:
-        // readiness above is never coupled to it, and any failure leaves the load
-        // `LOAD_UNKNOWN` (so a stale value never sticks and dispatch falls back to
-        // round-robin for this worker).
-        let depth = if ready {
-            self.fetch_load().await.unwrap_or(LOAD_UNKNOWN)
-        } else {
-            LOAD_UNKNOWN
-        };
-        self.load.store(depth, Ordering::Relaxed);
-        ready
+        let started = now_ms();
+        let was_ready = self.is_ready();
+        match self.health().await {
+            Health::Up => {
+                self.mark_up(started);
+                if !was_ready {
+                    tracing::info!(worker = %self.spec.worker_id, "worker is up");
+                }
+                // Best-effort load refresh for B3 dispatch bias — strictly a side
+                // channel: readiness above is never coupled to it, and any failure
+                // leaves the load `LOAD_UNKNOWN` (so a stale value never sticks and
+                // dispatch falls back to round-robin for this worker).
+                let load = self.read_engine(false).await.and_then(depth);
+                self.load
+                    .store(load.unwrap_or(LOAD_UNKNOWN), Ordering::Relaxed);
+            }
+            Health::Down => self.mark_down(),
+            Health::Silent => {
+                if !self.note_silence(started) {
+                    self.load.store(LOAD_UNKNOWN, Ordering::Relaxed);
+                    // Still in the pool and still given work, so its window has to be
+                    // right: too busy to answer is when other people need the room most.
+                    if self.pace.is_some() {
+                        self.read_engine(true).await;
+                    }
+                }
+            }
+        }
+        self.is_ready()
     }
 
     async fn submit(&self, item: &Item) -> Result<ItemResult, ForgeError> {
@@ -619,17 +1173,35 @@ impl Worker for HttpWorker {
         // chat / completions / embeddings), falling back to the worker's declared
         // kind when the item left `url` blank.
         let kind = EndpointKind::from_path(&item.url).unwrap_or(self.spec.endpoint_kind);
-        let started = std::time::Instant::now();
+        let mut body = self.body_for(item);
+        // An error that may be about the priority forge put on the item.
+        let mut blames_priority = None;
+        let seqs = sequences(kind, &body);
+        let started = Instant::now();
         let attempts = self.retry.max_attempts.max(1);
-        let mut last_err = String::from("no attempt made");
+        let mut last_err = String::from("worker went down before this item was sent");
+        // Set when an attempt failed in a way a dying engine would also produce.
+        let mut suspect = false;
 
-        for attempt in 0..attempts {
+        let mut tries = 0..attempts;
+        while let Some(attempt) = tries.next() {
             // Re-check the shared cooldown before every attempt, not just at submit() entry —
             // a prior attempt in *this* retry loop can arm it (a 429 or exhausted budget on
             // attempt N must not be retried on the same fleet-wide backoff-less schedule as
             // attempt N+1). A no-op fast path when nothing is armed.
             self.wait_out_cooldown().await;
-            match self.client.post(&url).json(&item.body).send().await {
+            // The endpoint went down while this item waited for a slot or backed off.
+            // Trying it anyway can only spend the item's retries on a box that cannot
+            // answer.
+            if !self.is_ready() {
+                return Err(ForgeError::WorkerUnavailable {
+                    reason: last_err,
+                    item_sent: attempt > 0,
+                });
+            }
+            let sent = Instant::now();
+            let on_wire = self.wire.enter(seqs);
+            match self.client.post(&url).json(&*body).send().await {
                 Ok(resp) => {
                     let status = resp.status();
                     // Learn from the response's rate-limit headers regardless of status
@@ -637,14 +1209,45 @@ impl Worker for HttpWorker {
                     // to slow down before the endpoint has to 429 us.
                     self.arm_cooldown(cooldown_from_headers(resp.headers()));
                     if status.is_success() {
+                        if let Some(error) = blames_priority.take() {
+                            if !self.priority_refused.swap(true, Ordering::Relaxed) {
+                                tracing::warn!(
+                                    worker = %self.spec.worker_id, %error,
+                                    "the engine takes no --engine-priority (vLLM needs \
+                                     --scheduling-policy priority); sending without it"
+                                );
+                            }
+                        }
                         let request_id = resp
                             .headers()
                             .get("x-request-id")
                             .and_then(|v| v.to_str().ok())
                             .map(str::to_string);
-                        let body: serde_json::Value = resp
-                            .json()
-                            .await
+                        // Read, then parse: a connection lost halfway through the body is
+                        // the engine dying mid-answer, and a body that arrives whole but
+                        // does not parse is a bad answer. Only the first is worth another
+                        // try, and only the second is the item's to answer for.
+                        let bytes = resp.bytes().await;
+                        drop(on_wire);
+                        let bytes = match bytes {
+                            Ok(b) => b,
+                            Err(e) => {
+                                last_err = format!("request error: reading response: {e}");
+                                suspect = true;
+                                if self.verify().await == Health::Down {
+                                    return Err(ForgeError::WorkerUnavailable {
+                                        reason: last_err,
+                                        item_sent: true,
+                                    });
+                                }
+                                self.inflight.record(false);
+                                if attempt + 1 < attempts {
+                                    tokio::time::sleep(self.retry.backoff(attempt)).await;
+                                }
+                                continue;
+                            }
+                        };
+                        let body: serde_json::Value = serde_json::from_slice(&bytes)
                             .map_err(|e| ForgeError::Worker(format!("decoding response: {e}")))?;
                         // Opt-in content validation: a structurally-bad 2xx (empty
                         // generation / non-JSON when JSON was required) is a *soft*
@@ -653,6 +1256,7 @@ impl Worker for HttpWorker {
                         // dead-letters with this reason instead of corrupting results.
                         if let Err(reason) = self.check.validate(kind, &body) {
                             last_err = format!("validation failed: {reason}");
+                            suspect = false;
                         } else {
                             // AIMD: a clean 2xx is the "increase" signal.
                             self.inflight.record(true);
@@ -690,21 +1294,51 @@ impl Worker for HttpWorker {
                             });
                         }
                     } else if is_retryable_status(status) {
+                        drop(on_wire);
                         last_err = format!("HTTP {status}");
+                        // A 429 is a live engine talking. A 5xx may be a live API in
+                        // front of a dead one, so it is worth asking before giving up.
+                        suspect = status.is_server_error();
                         // AIMD: 429/5xx is a transient-overload signal → decrease.
                         self.inflight.record(false);
                     } else {
                         // Terminal client error (400/401/403/404/422/…) — never retry.
-                        let body = resp.text().await.unwrap_or_default();
-                        return Err(ForgeError::Worker(format!(
-                            "HTTP {status} (terminal): {}",
-                            truncate(&body, 200)
-                        )));
+                        let answer = resp.text().await.unwrap_or_default();
+                        let why = format!("HTTP {status} (terminal): {}", truncate(&answer, 200));
+                        // The engine may have been started without priority scheduling, and
+                        // then it refuses every item of the job for what forge added. Or it
+                        // is quoting a request that is wrong in itself. Sent as it was
+                        // written, the item answers that, and it costs it no attempt.
+                        if matches!(body, Cow::Owned(_))
+                            && answer.to_ascii_lowercase().contains("priority")
+                        {
+                            blames_priority = Some(why);
+                            body = Cow::Borrowed(&item.body);
+                            tries = attempt..attempts;
+                            continue;
+                        }
+                        return Err(ForgeError::Worker(why));
                     }
                 }
                 Err(e) => {
-                    // Connection refused / timeout / reset — transient.
+                    drop(on_wire);
                     last_err = format!("request error: {e}");
+                    // Refused, reset, unreachable: either a blip or a dead box, and only
+                    // the endpoint can say which. Not congestion if it is dead, so the
+                    // limiter is told only about the blips — a restarted engine gets its
+                    // window back instead of climbing to it one slot at a time.
+                    //
+                    // A request that merely ran out of time is left alone: the engine
+                    // took it, and a generation too long for the timeout would look the
+                    // same on every other worker.
+                    let ran_long = e.is_timeout() && sent.elapsed() >= REQUEST_TIMEOUT;
+                    if !ran_long && self.verify().await == Health::Down {
+                        return Err(ForgeError::WorkerUnavailable {
+                            reason: last_err,
+                            item_sent: true,
+                        });
+                    }
+                    suspect = true;
                     // AIMD: a connection/timeout error is also an overload signal.
                     self.inflight.record(false);
                 }
@@ -715,6 +1349,14 @@ impl Worker for HttpWorker {
             }
         }
 
+        // Before blaming the item, make sure there is still an engine to have failed it.
+        // Undecided is not good enough: the item goes back, which its lease count bounds.
+        if suspect && self.verify().await != Health::Up {
+            return Err(ForgeError::WorkerUnavailable {
+                reason: last_err,
+                item_sent: true,
+            });
+        }
         Err(ForgeError::Worker(format!(
             "retries exhausted after {attempts} attempt(s): {last_err}"
         )))
@@ -871,6 +1513,13 @@ mod tests {
     #[tokio::test]
     async fn submit_retries_then_exhausts_on_persistent_5xx() {
         let server = MockServer::start().await;
+        // Healthy, so the 503s are about the item: a server with no good /health is one
+        // forge treats as down, and hands the item back instead.
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
         // max_attempts = 3 → the POST is tried exactly 3 times before giving up.
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(503))
@@ -879,6 +1528,7 @@ mod tests {
             .await;
 
         let err = worker(&server.uri()).submit(&item()).await.unwrap_err();
+        assert!(matches!(err, ForgeError::Worker(_)), "got: {err}");
         assert!(format!("{err}").contains("exhausted"), "got: {err}");
         // server drop verifies the .expect(3)
     }
@@ -1001,7 +1651,7 @@ mod tests {
             .await;
 
         let w = worker(&server.uri());
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         w.submit(&item()).await.unwrap();
         // The retry loop must have waited out the armed cooldown before its own next
         // attempt, not raced straight through on the item's (much shorter) backoff alone.
@@ -1033,6 +1683,153 @@ mod tests {
         let w = worker("http://127.0.0.1:1");
         assert!(!w.probe().await);
         assert!(!w.is_ready());
+    }
+
+    #[tokio::test]
+    async fn a_dead_endpoint_is_reported_as_unavailable_without_burning_retries() {
+        // Nothing listens here. The first refusal plus a failed health check settles it.
+        let w = HttpWorker::new(
+            WorkerSpec::new("w0", "http://127.0.0.1:1", EndpointKind::Chat).concurrency(4),
+        )
+        .unwrap()
+        .with_retry(RetryPolicy {
+            max_attempts: 5,
+            // Long enough that sleeping even once would show in the elapsed time.
+            base: Duration::from_secs(20),
+            cap: Duration::from_secs(20),
+        });
+        let started = Instant::now();
+        let err = w.submit(&item()).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ForgeError::WorkerUnavailable {
+                    item_sent: true,
+                    ..
+                }
+            ),
+            "the endpoint failed, not the item: {err}"
+        );
+        assert!(!w.is_ready(), "and it is out of the pool at once");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(
+            w.window(),
+            4,
+            "a death is not congestion: the window is intact for when it returns"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_window_the_dispatcher_sees_is_the_one_in_force() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&server)
+            .await;
+        let w = worker(&server.uri()); // declares 4, tries 3 times
+        assert_eq!(w.window(), 4);
+        let err = w.submit(&item()).await.unwrap_err();
+        assert!(
+            matches!(err, ForgeError::Worker(_)),
+            "a 429 is a live engine talking, whatever its health route says: {err}"
+        );
+        assert_eq!(w.window(), 1, "4 → 2 → 1, and leases must follow it down");
+    }
+
+    #[tokio::test]
+    async fn an_unready_worker_hands_the_item_back_without_sending_it() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let w = worker(&server.uri());
+        w.set_ready(false);
+        assert!(matches!(
+            w.submit(&item()).await.unwrap_err(),
+            ForgeError::WorkerUnavailable {
+                item_sent: false,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_silent_health_route_is_not_believed_on_the_first_silence() {
+        // Busy engines answer /health late. One unanswered probe is not a death.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(
+                ResponseTemplate::new(200).set_delay(PROBE_TIMEOUT + Duration::from_secs(5)),
+            )
+            .mount(&server)
+            .await;
+        let w = worker(&server.uri());
+        assert!(!w.probe().await, "never seen alive: silence is not trusted");
+        w.mark_up(now_ms());
+        assert!(w.probe().await, "still in the pool after one silence");
+        // Wind the clock back rather than wait out the rest of the grace.
+        w.silent_since_ms.store(
+            now_ms() - HEALTH_SILENCE.as_millis() as i64,
+            Ordering::Relaxed,
+        );
+        assert!(!w.probe().await, "but silence past the grace is a death");
+    }
+
+    #[tokio::test]
+    async fn a_busy_engine_that_drops_one_connection_is_neither_benched_nor_trusted() {
+        // Saturated: it resets requests, and `/health` is too slow to answer in time.
+        // One item's bad luck must not take the engine from every other item, and must
+        // not be held against the item either.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut head = [0u8; 4];
+                let _ = tokio::io::AsyncReadExt::read(&mut s, &mut head).await;
+                if &head == b"GET " {
+                    held.push(s); // never answered
+                } // a POST is dropped: a reset
+            }
+        });
+        let w = worker(&url);
+        w.mark_up(now_ms() - 1_000); // known to work
+        let err = w.submit(&item()).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ForgeError::WorkerUnavailable {
+                    item_sent: true,
+                    ..
+                }
+            ),
+            "undecided, so the item goes back rather than to the dead letters: {err}"
+        );
+        assert!(w.is_ready(), "and the engine keeps its place meanwhile");
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_hosted_endpoint_returns_when_anything_answers_there() {
+        // No health route on a hosted API. A worker found dead stays out until its host
+        // answers *something*; a 404 for the bare URL is a perfectly good sign of life.
+        let hosted = |url: &str| {
+            HttpWorker::new(
+                WorkerSpec::new("w0", url, EndpointKind::Chat)
+                    .engine_hint(forge_core::EngineHint::OpenAiApi),
+            )
+            .unwrap()
+        };
+        let gone = hosted("http://127.0.0.1:1");
+        gone.set_ready(false);
+        assert!(!gone.probe().await, "nothing there: must not flap back");
+        let server = MockServer::start().await;
+        let back = hosted(&server.uri());
+        back.set_ready(false);
+        assert!(back.probe().await);
     }
 
     #[tokio::test]
@@ -1122,6 +1919,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_moved_ceiling_takes_the_cap_with_it() {
+        let l = AimdLimit::new(4);
+        l.set_ceiling(6);
+        assert_eq!((l.effective(), l.sem.available_permits()), (6, 6));
+        l.set_ceiling(1);
+        assert_eq!((l.effective(), l.sem.available_permits()), (1, 1));
+        l.set_ceiling(3);
+        assert_eq!((l.effective(), l.sem.available_permits()), (3, 3));
+    }
+
+    #[tokio::test]
+    async fn a_ceiling_that_returns_lets_off_the_permits_still_owed() {
+        let l = AimdLimit::new(4);
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(l.acquire().await.unwrap());
+        }
+        l.set_ceiling(1);
+        assert_eq!(
+            (l.effective(), l.debt()),
+            (1, 3),
+            "nothing was free to take"
+        );
+        l.set_ceiling(3);
+        assert_eq!((l.effective(), l.debt()), (3, 1));
+        held.clear();
+        assert_eq!((l.debt(), l.sem.available_permits()), (0, 3));
+    }
+
+    #[tokio::test]
+    async fn a_cap_cut_by_congestion_does_not_jump_with_the_ceiling() {
+        let l = AimdLimit::new(8);
+        l.record(false);
+        l.set_ceiling(16);
+        assert_eq!(l.effective(), 4, "the engine said no at 8");
+        for _ in 0..(AIMD_INCREASE_AFTER * 100) {
+            l.record(true);
+        }
+        assert_eq!((l.effective(), l.sem.available_permits()), (16, 16));
+    }
+
+    #[tokio::test]
+    async fn a_cut_is_remembered_while_the_ceiling_is_below_it() {
+        let l = AimdLimit::new(64);
+        l.record(false);
+        l.set_ceiling(1);
+        l.record(false); // nothing left to cut, so nothing learned about 32
+        for (ceiling, cap) in [(1, 1), (8, 8), (64, 32)] {
+            l.set_ceiling(ceiling);
+            assert_eq!((l.effective(), l.sem.available_permits()), (cap, cap));
+        }
+        for _ in 0..(AIMD_INCREASE_AFTER * 100) {
+            l.record(true);
+        }
+        assert_eq!(l.effective(), 64);
+        l.set_ceiling(80);
+        assert_eq!(
+            l.effective(),
+            80,
+            "climbed back, so nothing is cut any more"
+        );
+    }
+
+    #[tokio::test]
     async fn validation_uses_item_endpoint_not_worker_default() {
         // A Chat-default worker handling an embeddings item (per-line url) must
         // validate it as an embedding — not look for chat `choices`.
@@ -1167,56 +2028,111 @@ mod tests {
     }
 
     #[test]
-    fn parse_vllm_waiting_picks_the_right_gauge() {
+    fn vllm_gauges_are_read_by_exact_name() {
         let body = "\
 # HELP vllm:num_requests_waiting Number of requests waiting.
 # TYPE vllm:num_requests_waiting gauge
 vllm:num_requests_running{model_name=\"x\"} 2.0
 vllm:num_requests_waiting{model_name=\"x\"} 7.0
+vllm:num_requests_waiting_by_reason{model_name=\"x\",reason=\"capacity\"} 100.0
 ";
-        assert_eq!(parse_vllm_waiting(body), Some(7));
-        // Unlabeled form parses too.
-        assert_eq!(parse_vllm_waiting("vllm:num_requests_waiting 3"), Some(3));
-        // An optional trailing Prometheus timestamp must be ignored (take the value,
-        // not the last field).
+        let load = parse_vllm(body).unwrap();
+        assert_eq!((load.running, load.waiting), (Some(2), Some(7)));
+
+        let waiting = |line: &str| parse_vllm(line).and_then(|l| l.waiting);
+        assert_eq!(waiting("vllm:num_requests_waiting 3"), Some(3), "no labels");
+        // The value, and not the timestamp that may follow it.
         assert_eq!(
-            parse_vllm_waiting("vllm:num_requests_waiting 7 1718000000000"),
+            waiting("vllm:num_requests_waiting 7 1718000000000"),
             Some(7)
         );
-        // Missing metric / malformed value → None.
-        assert_eq!(parse_vllm_waiting("vllm:num_requests_running 1.0"), None);
-        assert_eq!(parse_vllm_waiting("vllm:num_requests_waiting NaNish"), None);
+        // A label can hold spaces and braces.
+        assert_eq!(
+            waiting("vllm:num_requests_waiting{model_name=\"my {big} model\"} 7.0 1718"),
+            Some(7)
+        );
+        for not_there in [
+            "vllm:num_requests_running 1.0",
+            "vllm:num_requests_waiting NaNish",
+            "vllm:num_requests_waiting NaN",
+            "vllm:num_requests_waiting -1",
+            "vllm:num_requests_waiting",
+            "",
+        ] {
+            assert_eq!(parse_vllm(not_there), None, "{not_there:?}");
+        }
     }
 
     #[test]
-    fn parse_llamacpp_counts_busy_slots() {
-        let slots = json!([
+    fn every_engine_behind_a_vllm_endpoint_is_counted() {
+        // --data-parallel-size 2: one line each.
+        let load = parse_vllm(
+            "vllm:num_requests_running{engine=\"0\",model_name=\"m\"} 8.0\n\
+             vllm:num_requests_running{engine=\"1\",model_name=\"m\"} 5.0\n\
+             vllm:num_requests_waiting{engine=\"0\",model_name=\"m\"} 0.0\n\
+             vllm:num_requests_waiting{engine=\"1\",model_name=\"m\"} 4.0\n",
+        );
+        let load = load.unwrap();
+        assert_eq!((load.running, load.waiting), (Some(13), Some(4)));
+    }
+
+    #[test]
+    fn llamacpp_reports_slots_and_no_queue() {
+        let load = parse_llamacpp(&json!([
             {"id": 0, "is_processing": true},
             {"id": 1, "is_processing": false},
             {"id": 2, "is_processing": true},
-        ]);
-        assert_eq!(parse_llamacpp_busy_slots(&slots), Some(2));
-        assert_eq!(parse_llamacpp_busy_slots(&json!([])), Some(0));
-        // Older builds expose a `state` int (non-zero = busy).
+        ]))
+        .unwrap();
         assert_eq!(
-            parse_llamacpp_busy_slots(&json!([{"state": 1}, {"state": 0}])),
-            Some(1)
+            (load.running, load.waiting, load.slots),
+            (Some(2), None, Some(3))
         );
+        // Older builds expose a `state` int (non-zero = busy).
+        let old = parse_llamacpp(&json!([{"state": 1}, {"state": 0}])).unwrap();
+        assert_eq!((old.running, old.slots), (Some(1), Some(2)));
         // Not an array → unknown.
-        assert_eq!(parse_llamacpp_busy_slots(&json!({"slots": 1})), None);
+        assert_eq!(parse_llamacpp(&json!({"slots": 1})), None);
     }
 
     #[test]
-    fn parse_sglang_sums_waiting_reqs() {
-        let info = json!({"internal_states": [{"num_waiting_reqs": 5}, {"num_waiting_reqs": 3}]});
-        assert_eq!(parse_sglang_waiting(&info), Some(8));
-        // Top-level fallback.
+    fn sglang_ranks_are_summed() {
+        let rank = |running: u32, waiting: u32| {
+            json!({"dp_rank": 0, "num_running_reqs": running, "num_waiting_reqs": waiting,
+                   "max_running_requests": 64})
+        };
+        let load = parse_sglang(&json!({"version": "1.0.1", "loads": [rank(5, 1), rank(3, 2)]}));
+        let load = load.unwrap();
         assert_eq!(
-            parse_sglang_waiting(&json!({"waiting_queue_len": 4})),
-            Some(4)
+            (load.running, load.waiting, load.slots),
+            (Some(8), Some(3), Some(128))
         );
-        // Absent → None.
-        assert_eq!(parse_sglang_waiting(&json!({"version": "0.4"})), None);
+        for not_there in [json!({"version": "0.4"}), json!({"loads": []}), json!([])] {
+            assert_eq!(parse_sglang(&not_there), None, "{not_there}");
+        }
+    }
+
+    #[test]
+    fn a_request_is_counted_as_the_sequences_it_makes() {
+        use EndpointKind::*;
+        for (kind, body, expected) in [
+            (Chat, json!({"messages": []}), 1),
+            (Chat, json!({"messages": [], "n": 4}), 4),
+            (Chat, json!({"messages": [], "n": 0}), 1),
+            (Completions, json!({"prompt": "a"}), 1),
+            (Completions, json!({"prompt": ["a", "b"], "n": 3}), 6),
+            // One prompt, already tokenized; then two of them.
+            (Completions, json!({"prompt": [1, 2, 3]}), 1),
+            (Completions, json!({"prompt": [[1, 2], [3]]}), 2),
+            (Embeddings, json!({"input": ["a", "b", "c"]}), 3),
+            (Embeddings, json!({"input": []}), 1),
+            (Messages, json!({"messages": []}), 1),
+        ] {
+            assert_eq!(sequences(kind, &body), expected, "{kind:?} {body}");
+        }
+        // Refusing this is the engine's business; surviving it is ours.
+        let absurd = json!({"prompt": ["a", "b"], "n": u64::MAX});
+        assert!(sequences(Completions, &absurd) > 1);
     }
 
     #[tokio::test]
@@ -1307,6 +2223,270 @@ vllm:num_requests_waiting{model_name=\"x\"} 7.0
         w.load.store(5, Ordering::Relaxed);
         assert!(!w.probe().await); // unreachable → unready
         assert_eq!(w.load(), None); // stale load cleared
+    }
+
+    // ── auto concurrency, yielding, engine priority ──
+
+    /// Answers `/health`, and `/metrics` with these two counts.
+    async fn vllm(server: &MockServer, running: usize, waiting: usize) {
+        server.reset().await;
+        Mock::given(path("/health"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(server)
+            .await;
+        Mock::given(path("/metrics"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "vllm:num_requests_running {running}\nvllm:num_requests_waiting {waiting}\n"
+            )))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_probe_sets_the_window_the_dispatcher_sees() {
+        let server = MockServer::start().await;
+        let spec = WorkerSpec::new("w0", server.uri(), EndpointKind::Chat);
+        let w = HttpWorker::new(spec.concurrency(32).yield_floor(2)).unwrap();
+        // Another batch's handle on the same endpoint.
+        let sibling = w.sibling().unwrap();
+        vllm(&server, 1, 0).await;
+        assert!(w.probe().await);
+        assert_eq!((w.window(), sibling.window()), (2, 2), "someone is there");
+        vllm(&server, 0, 0).await;
+        let _forge_fills_it = [w.wire.enter(1), w.wire.enter(1)];
+        w.probe().await;
+        assert_eq!((w.window(), sibling.window()), (4, 4), "and has gone");
+    }
+
+    #[tokio::test]
+    async fn batches_probing_one_engine_do_not_take_its_requests_for_someone_elses() {
+        let server = MockServer::start().await;
+        vllm(&server, 0, 0).await;
+        // What the engine had in it when the first probe asked, told slowly.
+        Mock::given(path("/metrics"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(200))
+                    .set_body_string("vllm:num_requests_running 2\nvllm:num_requests_waiting 0\n"),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let spec = WorkerSpec::new("w0", server.uri(), EndpointKind::Chat);
+        let w = HttpWorker::new(spec.concurrency(32).yield_floor(1)).unwrap();
+        let sibling = w.sibling().unwrap();
+
+        let ours = [w.wire.enter(1), w.wire.enter(1)];
+        let first = {
+            let w = w.clone();
+            tokio::spawn(async move { w.probe().await })
+        };
+        let asked = || async {
+            let seen = server.received_requests().await.unwrap();
+            seen.iter().filter(|r| r.url.path() == "/metrics").count()
+        };
+        while asked().await == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Both finish while the answer is on its way, and another batch probes.
+        drop(ours);
+        sibling.probe().await;
+        first.await.unwrap();
+        assert_eq!(w.window(), 32, "both requests were forge's");
+        assert_eq!(asked().await, SAMPLES, "one reading does for both batches");
+    }
+
+    #[tokio::test]
+    async fn an_engine_too_busy_to_answer_health_is_still_given_way_to() {
+        for metrics in [
+            // It says someone is there, or it says nothing at all.
+            ResponseTemplate::new(200)
+                .set_body_string("vllm:num_requests_running 5\nvllm:num_requests_waiting 0\n"),
+            ResponseTemplate::new(503),
+        ] {
+            let server = MockServer::start().await;
+            let late = PROBE_TIMEOUT + Duration::from_secs(5);
+            Mock::given(path("/health"))
+                .respond_with(ResponseTemplate::new(200).set_delay(late))
+                .mount(&server)
+                .await;
+            Mock::given(path("/metrics"))
+                .respond_with(metrics)
+                .mount(&server)
+                .await;
+            let spec = WorkerSpec::new("w0", server.uri(), EndpointKind::Chat);
+            let w = HttpWorker::new(spec.concurrency(32).yield_floor(1)).unwrap();
+            w.mark_up(now_ms());
+            assert!(
+                w.probe().await,
+                "one silence does not take it out of the pool"
+            );
+            assert_eq!(w.window(), 1);
+        }
+    }
+
+    /// Visitors saturate the engine, so it refuses even the few requests forge has left
+    /// there. That is a cut like any other, and once they go it costs a delay and not the
+    /// climb of one slot at a time all the way up: the window restarts from the floor.
+    #[tokio::test]
+    async fn a_refusal_while_yielding_only_delays_the_way_back() {
+        // Requests answered until forge has all 64 places again.
+        let way_back = |refused: bool| {
+            let spec = WorkerSpec::new("w0", "http://gpu", EndpointKind::Chat);
+            let mut pace = Pace::new(&spec.concurrency(64).yield_floor(4)).unwrap();
+            let limit = AimdLimit::new(64);
+            let look = |pace: &mut Pace, others: u32| {
+                let own = limit.effective();
+                let engine = EngineLoad {
+                    running: Some(own as u32 + others),
+                    waiting: Some(0),
+                    slots: None,
+                };
+                let sample = Sample {
+                    engine,
+                    items: own,
+                    seqs: own,
+                };
+                pace.next(Reading::of(vec![sample], own));
+                limit.set_ceiling(pace.window());
+            };
+            look(&mut pace, 9);
+            if refused {
+                limit.record(false);
+                assert_eq!(limit.effective(), 2);
+            }
+            let mut answered = 0;
+            while limit.effective() < 64 {
+                look(&mut pace, 0);
+                // Slow work: each request is answered once between two probes.
+                for _ in 0..limit.effective() {
+                    limit.record(true);
+                    answered += 1;
+                }
+                assert!(answered < 1000, "never got back");
+            }
+            answered
+        };
+        let (calm, refused) = (way_back(false), way_back(true));
+        assert!(refused < 3 * calm, "{refused} answers, against {calm}");
+    }
+
+    #[tokio::test]
+    async fn auto_where_there_is_no_queue_to_read_is_todays_default() {
+        for hint in [EngineHint::Router, EngineHint::OpenAiApi] {
+            let spec = WorkerSpec::new("w0", "http://gw", EndpointKind::Chat);
+            let w = HttpWorker::new(spec.engine_hint(hint).auto_concurrency()).unwrap();
+            assert_eq!(w.window(), 256);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_is_on_the_wire_only_while_the_engine_has_it() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_millis(50)))
+            .mount(&server)
+            .await;
+        Mock::given(path("/health"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let w = worker(&server.uri()).with_retry(RetryPolicy {
+            max_attempts: 2,
+            base: Duration::from_secs(30),
+            cap: Duration::from_secs(30),
+        });
+        let submitted = {
+            let w = w.clone();
+            tokio::spawn(async move { w.submit(&item()).await })
+        };
+        let on_wire = || w.wire.0.lock().unwrap().items;
+        while on_wire() == 0 {
+            tokio::task::yield_now().await;
+        }
+        // Refused, and now waiting out its backoff with its permit in hand.
+        while on_wire() == 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!submitted.is_finished());
+        assert_eq!(w.wire.take_peak(), (1, 1));
+        assert_eq!(w.wire.take_peak(), (0, 0), "since it was last asked");
+        submitted.abort();
+    }
+
+    #[tokio::test]
+    async fn the_priority_goes_to_vllm_and_never_over_the_items_own() {
+        let spec = |hint| {
+            WorkerSpec::new("w0", "http://gpu", EndpointKind::Chat)
+                .engine_hint(hint)
+                .engine_priority(10)
+        };
+        let vllm = HttpWorker::new(spec(EngineHint::Vllm)).unwrap();
+        let mut it = item();
+        assert_eq!(vllm.body_for(&it)["priority"], 10);
+        // SGLang reads the same field the other way up, and a hosted API refuses it.
+        for hint in [EngineHint::Sglang, EngineHint::OpenAiApi] {
+            let other = HttpWorker::new(spec(hint)).unwrap();
+            assert_eq!(*other.body_for(&it), it.body, "{hint:?}");
+        }
+        it.body["priority"] = json!(3);
+        assert_eq!(vllm.body_for(&it)["priority"], 3);
+    }
+
+    #[tokio::test]
+    async fn an_engine_without_priority_scheduling_does_not_cost_the_job() {
+        use wiremock::matchers::body_partial_json;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"priority": 10})))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_string("Got priority 10 but Priority scheduling is not enabled."),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"content": "ok"}}]
+            })))
+            .mount(&server)
+            .await;
+        let spec = WorkerSpec::new("w0", server.uri(), EndpointKind::Chat).engine_priority(10);
+        let w = HttpWorker::new(spec).unwrap();
+        // One try each: finding out must not use up an item's retries.
+        let w = w.with_retry(RetryPolicy {
+            max_attempts: 1,
+            ..RetryPolicy::default()
+        });
+        assert!(w.submit(&item()).await.unwrap().is_success());
+        assert!(w.submit(&item()).await.unwrap().is_success());
+        let sent = server.received_requests().await.unwrap().len();
+        assert_eq!(
+            sent, 3,
+            "refused once, sent as written, and then never stamped"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bad_item_does_not_turn_the_priority_off() {
+        // vLLM's validation errors quote the request, so this one holds the word too.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(
+                "[{'type': 'missing', 'loc': ('body', 'model'), 'input': {'priority': 10}}]",
+            ))
+            .mount(&server)
+            .await;
+        let spec = WorkerSpec::new("w0", server.uri(), EndpointKind::Chat).engine_priority(10);
+        let w = HttpWorker::new(spec).unwrap();
+        let err = w.submit(&item()).await.unwrap_err();
+        assert!(
+            matches!(err, ForgeError::Worker(_)),
+            "the item's own: {err}"
+        );
+        assert_eq!(w.body_for(&item())["priority"], 10, "and still sent");
     }
 
     // ── governor GCRA rate ceiling (feature-gated; CI runs --features governor) ──

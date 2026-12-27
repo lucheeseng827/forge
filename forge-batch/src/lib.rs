@@ -54,7 +54,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use forge_core::{now_ms, BatchRun, ForgeError, Queue, RunConfig, Worker};
+use forge_core::{now_ms, BatchRun, ForgeError, Queue, QueueCounts, RunConfig, Worker};
 use forge_queue::SqliteQueue;
 use forge_store::JsonlStore;
 use forge_worker::HttpWorker;
@@ -62,7 +62,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod openai;
 pub use openai::{
-    BatchObject, CreateBatchRequest, FileDeleted, FileObject, ListEnvelope, OutputLine,
+    BatchObject, CreateBatchRequest, FileDeleted, FileObject, ListEnvelope, OutputLine, Projection,
     RequestCounts,
 };
 
@@ -117,8 +117,11 @@ fn read_body_capped(reader: &mut dyn Read, max: u64) -> std::io::Result<Option<V
 /// while tests wire an in-process mock — the same seam `BatchRun` already exposes by
 /// being generic over [`Worker`].
 ///
-/// A **fresh** `Vec` of workers is built per batch (each carries its own keep-alive
-/// client + AIMD limiter), so concurrent batches don't share in-flight limiters.
+/// Built once per batch, because each batch runs on its own runtime. What the workers
+/// *know* about an endpoint must nevertheless be shared between those builds: the
+/// in-flight cap is the GPU's, not the batch's, so a fleet that handed every batch its
+/// own limiter would let N concurrent batches put N caps' worth of requests on one
+/// engine.
 pub trait WorkerFleet: Send + Sync + 'static {
     type W: Worker + Send + Sync + 'static;
 
@@ -129,25 +132,31 @@ pub trait WorkerFleet: Send + Sync + 'static {
 
 /// The production fleet: real [`HttpWorker`]s over BYO OpenAI-compatible endpoints,
 /// carrying the same retry + response-validation policy the `forge run` CLI applies.
+///
+/// One set of endpoints for the life of the server. Every batch gets its own handles on
+/// them ([`HttpWorker::sibling`]), sharing each endpoint's limiter, readiness and
+/// cooldown, so what one batch learns about a GPU the others act on.
 pub struct HttpFleet {
-    specs: Vec<forge_core::WorkerSpec>,
-    retry: forge_core::RetryPolicy,
-    validation: forge_core::ResponseCheck,
+    endpoints: Vec<HttpWorker>,
 }
 
 impl HttpFleet {
     /// Build from the resolved worker specs + policies (the CLI derives these from its
-    /// shared `WorkerArgs`, exactly as `forge run` does).
+    /// shared `WorkerArgs`, exactly as `forge run` does). Fails on a worker that cannot
+    /// be constructed, so a bad one stops the server at startup instead of failing every
+    /// batch later.
     pub fn new(
         specs: Vec<forge_core::WorkerSpec>,
         retry: forge_core::RetryPolicy,
         validation: forge_core::ResponseCheck,
-    ) -> Self {
-        Self {
-            specs,
-            retry,
-            validation,
-        }
+    ) -> Result<Self, ForgeError> {
+        let endpoints = specs
+            .into_iter()
+            .map(|spec| {
+                HttpWorker::new(spec).map(|w| w.with_retry(retry).with_validation(validation))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self { endpoints })
     }
 }
 
@@ -155,13 +164,7 @@ impl WorkerFleet for HttpFleet {
     type W = HttpWorker;
 
     fn build(&self) -> Result<Vec<HttpWorker>, ForgeError> {
-        self.specs
-            .iter()
-            .map(|spec| {
-                HttpWorker::new(spec.clone())
-                    .map(|w| w.with_retry(self.retry).with_validation(self.validation))
-            })
-            .collect()
+        self.endpoints.iter().map(HttpWorker::sibling).collect()
     }
 }
 
@@ -321,7 +324,7 @@ impl FileRecord {
             id: self.id.clone(),
             object: "file".to_string(),
             bytes: self.bytes,
-            created_at: self.created_at,
+            created_at: secs(self.created_at),
             filename: self.filename.clone(),
             purpose: self.purpose.clone(),
         }
@@ -597,6 +600,58 @@ fn remove_deleted_results(entry: &BatchEntry) {
     }
 }
 
+/// Sort key for a listing, from the on-disk time: the one that is served is in seconds,
+/// too coarse to order by. The id settles a tie, so that pages split the same way on
+/// every call.
+fn newest_first(created_at_ms: i64, id: &str) -> (std::cmp::Reverse<i64>, String) {
+    (std::cmp::Reverse(created_at_ms), id.to_string())
+}
+
+/// An on-disk time (ms) as the OpenAI shapes carry it.
+fn secs(ms: i64) -> i64 {
+    ms.div_euclid(1000)
+}
+
+/// Seconds in a `completion_window`: `24h`, and the like. `None` for anything else, `0h`
+/// included, which has always been accepted and echoed, and is a batch with no deadline.
+fn window_secs(window: &str) -> Option<i64> {
+    let (n, unit) = window.split_at_checked(window.len().checked_sub(1)?)?;
+    let unit = match unit {
+        "m" => 60,
+        "h" => 60 * 60,
+        "d" => 24 * 60 * 60,
+        _ => return None,
+    };
+    // `parse` alone would take a leading `+`.
+    if !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u32 = n.parse().ok().filter(|&n| n > 0)?;
+    Some(i64::from(n) * unit)
+}
+
+impl BatchRecord {
+    fn expires_at(&self) -> Option<i64> {
+        Some(secs(self.created_at) + window_secs(&self.completion_window)?)
+    }
+
+    /// When it should finish, all times in seconds.
+    fn projection(&self, counts: QueueCounts, per_sec: Option<f64>, now: i64) -> Projection {
+        let finishes_at = per_sec
+            .and_then(|speed| counts.eta_secs(speed))
+            .map(|eta| now.saturating_add_unsigned(eta));
+        let misses_window = self.expires_at().and_then(|by| match finishes_at {
+            Some(at) => Some(at > by),
+            None => (now > by).then_some(true),
+        });
+        Projection {
+            requests_per_sec: per_sec,
+            finishes_at,
+            misses_window,
+        }
+    }
+}
+
 fn record_to_object(record: &BatchRecord, counts: RequestCounts) -> BatchObject {
     BatchObject {
         id: record.id.clone(),
@@ -607,11 +662,15 @@ fn record_to_object(record: &BatchRecord, counts: RequestCounts) -> BatchObject 
         status: record.status.clone(),
         output_file_id: record.output_file_id.clone(),
         error_file_id: record.error_file_id.clone(),
-        created_at: record.created_at,
-        in_progress_at: record.in_progress_at,
-        completed_at: record.completed_at,
-        cancelled_at: record.cancelled_at,
+        created_at: secs(record.created_at),
+        in_progress_at: record.in_progress_at.map(secs),
+        completed_at: record.completed_at.map(secs),
+        cancelled_at: record.cancelled_at.map(secs),
+        expires_at: record.expires_at(),
         request_counts: counts,
+        // `describe_batch` fills it in, once there is anything to say.
+        projection: (record.status == S_IN_PROGRESS)
+            .then(|| record.projection(QueueCounts::default(), None, secs(now_ms()))),
     }
 }
 
@@ -1009,11 +1068,31 @@ async fn run_batch_inner<F: WorkerFleet>(
 
     let workers = state.fleet.build()?;
     let store = JsonlStore::new(dir.join(RAW_OUTPUT));
-    BatchRun::new(queue, workers, store)
-        .with_config(state.run_config)
-        .run()
-        .await?;
-    Ok(())
+    let run = BatchRun::new(queue, workers, store).with_config(state.run_config);
+    loop {
+        match run.run().await {
+            Ok(_) => return Ok(()),
+            // A fleet that has never served this batch is most likely misconfigured, and
+            // the client should hear so. One that *has* is down — rebooting, reloading a
+            // model, waiting on spot capacity — and nobody is awake to resubmit, so keep
+            // the batch and go on waiting. A cancel or a shutdown still ends the wait.
+            Err(e @ ForgeError::WorkerUnavailable { .. }) => {
+                let c = run.queue().counts().await?;
+                if c.done + c.dead == 0 {
+                    return Err(e);
+                }
+                tracing::warn!(
+                    error = %e,
+                    done = c.done,
+                    pending = c.pending,
+                    "the whole fleet is down; batch kept in progress until it returns"
+                );
+                // `run` has already waited out the grace, unless that is zero.
+                tokio::time::sleep(state.run_config.poll_interval).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 // ───────────────────────────── routing ─────────────────────────────
@@ -1182,21 +1261,16 @@ fn file_object<F: WorkerFleet>(req: tiny_http::Request, state: &Arc<ServerState<
 /// `?limit=` (see [`list_page`]), in the OpenAI list envelope.
 fn list_files<F: WorkerFleet>(req: tiny_http::Request, state: &Arc<ServerState<F>>) {
     let purpose = query_param(req.url(), "purpose");
-    let mut data: Vec<FileObject> = {
+    let data: Vec<FileObject> = {
         let reg = state.registry.lock().unwrap();
-        reg.files
+        let mut files: Vec<&FileRecord> = reg
+            .files
             .values()
             .filter(|f| purpose.as_deref().map_or(true, |p| f.purpose == p))
-            .map(FileRecord::to_object)
-            .collect()
+            .collect();
+        files.sort_by_key(|f| newest_first(f.created_at, &f.id));
+        files.into_iter().map(FileRecord::to_object).collect()
     };
-    // Newest first, with the id as a tiebreak so two uploads in the same millisecond
-    // list in the same order on every call.
-    data.sort_by(|a, b| {
-        b.created_at
-            .cmp(&a.created_at)
-            .then_with(|| a.id.cmp(&b.id))
-    });
     match list_page(req.url(), data, |f| f.id.as_str()) {
         Ok(page) => respond_json(req, 200, serde_json::to_string(&page).unwrap_or_default()),
         Err(msg) => respond_text(req, 400, &msg),
@@ -1729,20 +1803,17 @@ fn serve_metrics<F: WorkerFleet>(
     // Snapshot ids and statuses under the lock, then read each batch's live counts
     // outside it — `read_counts` takes the same lock, and holding it across a queue
     // read would serialize every request behind a scrape.
-    let (ids, files): (Vec<(String, String)>, usize) = {
+    let (batches, files): (Vec<BatchRecord>, usize) = {
         let reg = state.registry.lock().unwrap();
         (
-            reg.batches
-                .iter()
-                .map(|(id, e)| (id.clone(), e.record.status.clone()))
-                .collect(),
+            reg.batches.values().map(|e| e.record.clone()).collect(),
             reg.files.len(),
         )
     };
 
     let mut by_status: BTreeMap<&str, u64> = BTreeMap::new();
-    for (_, status) in &ids {
-        *by_status.entry(status.as_str()).or_default() += 1;
+    for b in &batches {
+        *by_status.entry(b.status.as_str()).or_default() += 1;
     }
     // Report every status the server can produce, including the ones at zero, so a
     // dashboard does not show a gap when nothing has failed yet.
@@ -1756,17 +1827,18 @@ fn serve_metrics<F: WorkerFleet>(
         by_status.entry(st).or_insert(0);
     }
 
-    let mut items = forge_core::QueueCounts::default();
-    for (id, status) in &ids {
-        if status != S_IN_PROGRESS {
+    let mut items = QueueCounts::default();
+    let mut late = 0;
+    for b in &batches {
+        if b.status != S_IN_PROGRESS {
             continue; // finished batches' queues tell us nothing about current load
         }
-        if let Some(c) = read_counts(rt, state, id) {
-            items.pending += c.pending;
-            items.leased += c.leased;
-            items.done += c.done;
-            items.dead += c.dead;
-        }
+        let c = read_counts(rt, state, &b.id).unwrap_or_default();
+        items.pending += c.pending;
+        items.leased += c.leased;
+        items.done += c.done;
+        items.dead += c.dead;
+        late += u64::from(project(rt, state, b, c).misses_window == Some(true));
     }
 
     let m = &state.metrics;
@@ -1779,6 +1851,13 @@ fn serve_metrics<F: WorkerFleet>(
     for (status, n) in &by_status {
         let _ = writeln!(s, "forge_batches{{status=\"{status}\"}} {n}");
     }
+    let _ = writeln!(
+        s,
+        "# HELP forge_batches_late In-progress batches past, or on course to miss, their \
+         completion window."
+    );
+    let _ = writeln!(s, "# TYPE forge_batches_late gauge");
+    let _ = writeln!(s, "forge_batches_late {late}");
     let _ = writeln!(
         s,
         "# HELP forge_files Uploaded input/output files retained."
@@ -1848,26 +1927,89 @@ fn serve_metrics<F: WorkerFleet>(
     let _ = req.respond(tiny_http::Response::from_string(s).with_header(header));
 }
 
-/// Read the live queue counts for a batch, opening (and caching) a read handle to its
-/// `ckpt.db` on first use. `None` if the queue can't be read (e.g. never hydrated).
+/// The read handle to a batch's `ckpt.db`, opened (and cached) on first use. `None` if it
+/// can't be read (e.g. never hydrated).
+fn read_queue<F: WorkerFleet>(state: &Arc<ServerState<F>>, id: &str) -> Option<Arc<SqliteQueue>> {
+    let mut reg = state.registry.lock().unwrap();
+    let entry = reg.batches.get_mut(id)?;
+    if entry.read_queue.is_none() {
+        let ckpt = entry.ckpt_path();
+        if ckpt.exists() {
+            entry.read_queue = SqliteQueue::open(&ckpt).ok().map(Arc::new);
+        }
+    }
+    entry.read_queue.clone()
+}
+
+/// Read the live queue counts for a batch.
 fn read_counts<F: WorkerFleet>(
     rt: &tokio::runtime::Handle,
     state: &Arc<ServerState<F>>,
     id: &str,
-) -> Option<forge_core::QueueCounts> {
-    let read_q = {
-        let mut reg = state.registry.lock().unwrap();
-        let entry = reg.batches.get_mut(id)?;
-        if entry.read_queue.is_none() {
-            let ckpt = entry.ckpt_path();
-            if ckpt.exists() {
-                entry.read_queue = SqliteQueue::open(&ckpt).ok().map(Arc::new);
-            }
-        }
-        entry.read_queue.clone()
-    };
-    let q = read_q?;
+) -> Option<QueueCounts> {
+    let q = read_queue(state, id)?;
     rt.block_on(q.counts()).ok()
+}
+
+/// When a batch that is `in_progress` with these counts should finish.
+fn project<F: WorkerFleet>(
+    rt: &tokio::runtime::Handle,
+    state: &Arc<ServerState<F>>,
+    record: &BatchRecord,
+    counts: QueueCounts,
+) -> Projection {
+    let per_sec = read_queue(state, &record.id).and_then(|q| rt.block_on(q.items_per_sec()));
+    record.projection(counts, per_sec, secs(now_ms()))
+}
+
+/// A batch's record and its counts, in agreement.
+///
+/// The two live in different places (the registry, the checkpoint), and a batch can
+/// finish between reading one and the other. That would pair a final status with counts
+/// from just before it — `completed`, 7 of 8 — and a client stops polling on exactly that
+/// answer, left believing an item was lost. So the status is read on both sides of the
+/// counts, and counts that straddle a change are read again.
+fn read_consistent(
+    record: impl Fn() -> Option<BatchRecord>,
+    counts: impl Fn() -> Option<QueueCounts>,
+) -> Option<(BatchRecord, Option<QueueCounts>)> {
+    let before = record()?;
+    let seen = counts();
+    let after = record()?;
+    let seen = if after.status == before.status {
+        seen
+    } else {
+        counts()
+    };
+    Some((after, seen))
+}
+
+/// One batch as the API shows it. `None` if there is no such batch.
+fn describe_batch<F: WorkerFleet>(
+    rt: &tokio::runtime::Handle,
+    state: &Arc<ServerState<F>>,
+    id: &str,
+) -> Option<BatchObject> {
+    let (record, counts) = read_consistent(
+        || {
+            let reg = state.registry.lock().unwrap();
+            reg.batches.get(id).map(|e| e.record.clone())
+        },
+        || read_counts(rt, state, id),
+    )?;
+    let counts = counts.unwrap_or_default();
+    let mut object = record_to_object(
+        &record,
+        RequestCounts {
+            total: counts.total(),
+            completed: counts.done,
+            failed: counts.dead,
+        },
+    );
+    if record.status == S_IN_PROGRESS {
+        object.projection = Some(project(rt, state, &record, counts));
+    }
+    Some(object)
 }
 
 fn get_batch<F: WorkerFleet>(
@@ -1888,36 +2030,21 @@ fn get_batch<F: WorkerFleet>(
         return respond_text(req, 404, "no such batch");
     }
 
-    let counts = read_counts(rt, state, id);
-    let rc = counts
-        .map(|c| RequestCounts {
-            total: c.total(),
-            completed: c.done,
-            failed: c.dead,
-        })
-        .unwrap_or_default();
-
     // Restart recovery: a batch left `in_progress` with no running task (its process
     // died) whose queue is now drained is really finished — finalize it on read so its
     // results become fetchable. We require total > 0 so a not-yet-hydrated batch isn't
     // falsely completed.
     if status == S_IN_PROGRESS
         && !task_running
-        && counts
-            .map(|c| c.total() > 0 && c.is_drained())
-            .unwrap_or(false)
+        && read_counts(rt, state, id).is_some_and(|c| c.total() > 0 && c.is_drained())
     {
         finalize_completed(state, id);
     }
 
-    let object = {
-        let reg = state.registry.lock().unwrap();
-        match reg.batches.get(id) {
-            Some(e) => record_to_object(&e.record, rc),
-            None => return respond_text(req, 404, "no such batch"),
-        }
-    };
-    respond_json(req, 200, serde_json::to_string(&object).unwrap_or_default());
+    match describe_batch(rt, state, id) {
+        Some(object) => respond_json(req, 200, serde_json::to_string(&object).unwrap_or_default()),
+        None => respond_text(req, 404, "no such batch"),
+    }
 }
 
 fn list_batches<F: WorkerFleet>(
@@ -1929,29 +2056,14 @@ fn list_batches<F: WorkerFleet>(
     // the async count reads.
     let ids: Vec<String> = {
         let reg = state.registry.lock().unwrap();
-        reg.batches.keys().cloned().collect()
+        let mut batches: Vec<&BatchRecord> = reg.batches.values().map(|e| &e.record).collect();
+        batches.sort_by_key(|b| newest_first(b.created_at, &b.id));
+        batches.into_iter().map(|b| b.id.clone()).collect()
     };
     let mut data = Vec::with_capacity(ids.len());
     for id in &ids {
-        let counts = read_counts(rt, state, id);
-        let rc = counts
-            .map(|c| RequestCounts {
-                total: c.total(),
-                completed: c.done,
-                failed: c.dead,
-            })
-            .unwrap_or_default();
-        let reg = state.registry.lock().unwrap();
-        if let Some(e) = reg.batches.get(id) {
-            data.push(record_to_object(&e.record, rc));
-        }
+        data.extend(describe_batch(rt, state, id));
     }
-    // Newest first, with the id as a tiebreak so pages split the same way on every call.
-    data.sort_by(|a, b| {
-        b.created_at
-            .cmp(&a.created_at)
-            .then_with(|| a.id.cmp(&b.id))
-    });
     match list_page(req.url(), data, |b| b.id.as_str()) {
         Ok(page) => respond_json(req, 200, serde_json::to_string(&page).unwrap_or_default()),
         Err(msg) => respond_text(req, 400, &msg),
@@ -1986,22 +2098,10 @@ fn cancel_batch<F: WorkerFleet>(
 
     // Live counts, exactly like get_batch/list_batches — the cancelled batch's progress
     // at the moment of cancellation, not a hardcoded all-zero placeholder.
-    let counts = read_counts(rt, state, id);
-    let rc = counts
-        .map(|c| RequestCounts {
-            total: c.total(),
-            completed: c.done,
-            failed: c.dead,
-        })
-        .unwrap_or_default();
-    let object = {
-        let reg = state.registry.lock().unwrap();
-        match reg.batches.get(id) {
-            Some(e) => record_to_object(&e.record, rc),
-            None => return respond_text(req, 404, "no such batch"),
-        }
-    };
-    respond_json(req, 200, serde_json::to_string(&object).unwrap_or_default());
+    match describe_batch(rt, state, id) {
+        Some(object) => respond_json(req, 200, serde_json::to_string(&object).unwrap_or_default()),
+        None => respond_text(req, 404, "no such batch"),
+    }
 }
 
 // ───────────────────────────── http helpers ─────────────────────────────
@@ -2091,6 +2191,96 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_batch_that_finishes_mid_read_is_not_shown_short_an_item() {
+        use std::cell::Cell;
+        // The batch finishes just after the first read of its counts.
+        let finished = Cell::new(false);
+        let record = || {
+            let status = if finished.get() {
+                S_COMPLETED
+            } else {
+                S_IN_PROGRESS
+            };
+            serde_json::from_value(serde_json::json!({
+                "id": "b", "endpoint": "/v1/chat/completions", "input_file_id": "f",
+                "completion_window": "24h", "status": status, "created_at": 0,
+                "in_progress_at": 0, "completed_at": null, "cancelled_at": null,
+                "output_file_id": null, "error_file_id": null,
+            }))
+            .ok()
+        };
+        let counts = || {
+            let done = if finished.replace(true) { 8 } else { 7 };
+            Some(QueueCounts {
+                done,
+                leased: 8 - done,
+                ..Default::default()
+            })
+        };
+        let (record, counts) = read_consistent(record, counts).expect("the batch exists");
+        assert_eq!(record.status, S_COMPLETED);
+        assert_eq!(
+            counts.unwrap().done,
+            8,
+            "`completed` must come with final counts"
+        );
+    }
+
+    #[test]
+    fn a_projection_says_when_a_batch_will_miss_its_window() {
+        let batch = |window: &str| -> BatchRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": "b", "endpoint": "/v1/chat/completions", "input_file_id": "f",
+                "completion_window": window, "status": S_IN_PROGRESS,
+                "created_at": 1_000_999, "in_progress_at": null, "completed_at": null,
+                "cancelled_at": null, "output_file_id": null, "error_file_id": null,
+            }))
+            .unwrap()
+        };
+        let left = QueueCounts {
+            pending: 5_000,
+            leased: 2_200,
+            done: 9,
+            dead: 9,
+        };
+        let project = |window: &str, per_sec, now| {
+            let p = batch(window).projection(left, per_sec, now);
+            (p.finishes_at, p.misses_window)
+        };
+        // 7200 left at 2/s is an hour, and the batch was created at 1000 s.
+        assert_eq!(batch("1h").expires_at(), Some(4_600));
+        assert_eq!(project("1h", Some(2.0), 1_000), (Some(4_600), Some(false)));
+        assert_eq!(project("1h", Some(2.0), 1_001), (Some(4_601), Some(true)));
+        // No speed: nothing to say, until the window has passed.
+        assert_eq!(project("1h", None, 4_600), (None, None));
+        assert_eq!(project("1h", None, 4_601), (None, Some(true)));
+        // No deadline to miss.
+        assert_eq!(project("soon", Some(2.0), 1_000), (Some(4_600), None));
+    }
+
+    #[test]
+    fn completion_windows_are_read_as_openai_writes_them() {
+        assert_eq!(window_secs("24h"), Some(86_400));
+        assert_eq!(window_secs("90m"), Some(5_400));
+        assert_eq!(window_secs("7d"), Some(604_800));
+        for other in [
+            "0h",
+            "+1h",
+            "",
+            "h",
+            "24",
+            "-1h",
+            "1.5h",
+            "24 h",
+            "1é",
+            "é",
+            "99999999999h",
+        ] {
+            assert_eq!(window_secs(other), None, "{other}");
+        }
     }
 
     #[test]

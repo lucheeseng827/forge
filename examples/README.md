@@ -27,6 +27,9 @@ is the `poison-1` line in `prompts.jsonl`, there to show the dead-letter path.
 ## 3. Run a batch
 
 ```sh
+# Optional: what is out there, and how would forge load it? Sends no inference.
+forge fleet --workers http://127.0.0.1:8000
+
 forge run \
   --input examples/prompts.jsonl \
   --workers http://127.0.0.1:8000 \

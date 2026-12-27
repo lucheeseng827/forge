@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::error::ForgeError;
-use crate::types::{Item, ItemResult, Shard, WorkerSpec};
+use crate::types::{Item, ItemResult, Shard, TerminalBatch, WorkerSpec};
 
 /// A snapshot of queue cardinalities, for `forge status` and the loop's
 /// drain-complete check.
@@ -27,6 +27,13 @@ impl QueueCounts {
     /// The run is drained when nothing is pending or in flight.
     pub fn is_drained(&self) -> bool {
         self.pending == 0 && self.leased == 0
+    }
+
+    /// Seconds until nothing is left, if items go on finishing at this rate. `None` when
+    /// nothing is left, or nothing is finishing.
+    pub fn eta_secs(&self, items_per_sec: f64) -> Option<u64> {
+        let left = self.pending + self.leased;
+        (left > 0 && items_per_sec > 0.0).then(|| (left as f64 / items_per_sec).ceil() as u64)
     }
 }
 
@@ -67,6 +74,24 @@ pub trait Queue {
         error: &str,
     ) -> Result<bool, ForgeError>;
 
+    /// `Leased → Pending`, recording `error`: hand an item back because its **worker**
+    /// failed, not the item. Lease-fenced on `attempt` exactly like
+    /// [`ack`](Queue::ack), and `attempts` is **not** rolled back — it is the lease
+    /// generation the fence compares, and it is what bounds how often an item that
+    /// takes engines down with it can be tried.
+    ///
+    /// The default does nothing and returns `false`, which is correct for a backend
+    /// that has not implemented it: the item stays leased and the reaper re-queues it
+    /// when the lease expires. The cost is only that wait.
+    async fn release(
+        &self,
+        _custom_id: &str,
+        _attempt: u32,
+        _error: &str,
+    ) -> Result<bool, ForgeError> {
+        Ok(false)
+    }
+
     /// Current cardinalities by state.
     async fn counts(&self) -> Result<QueueCounts, ForgeError>;
 
@@ -86,6 +111,19 @@ pub trait Queue {
     /// Default `None` keeps every existing backend correct (a full re-scan).
     async fn hydrated_through(&self) -> Result<Option<(u64, u64)>, ForgeError> {
         Ok(None)
+    }
+
+    /// A run is starting on this queue. What [`record_progress`](Self::record_progress)
+    /// kept for an earlier one says nothing about its speed. Default: a no-op.
+    async fn start_progress(&self) -> Result<(), ForgeError> {
+        Ok(())
+    }
+
+    /// `finished` items reached a terminal state since this was last called. A run calls
+    /// it every [`PROGRESS_EVERY`](crate::PROGRESS_EVERY), so that another process can
+    /// tell how fast it is going. Default: a no-op, and the speed is then not known.
+    async fn record_progress(&self, _finished: u64) -> Result<(), ForgeError> {
+        Ok(())
     }
 }
 
@@ -112,8 +150,20 @@ pub trait Worker {
         None
     }
 
+    /// How many requests this worker will actually run at once **right now**. The run
+    /// loop sizes leases from it, so a worker that has backed off is given only what it
+    /// can start on, instead of holding leases it cannot serve while its peers sit
+    /// idle. Default: the declared cap, which is right for a worker with no adaptive
+    /// limiter.
+    fn window(&self) -> usize {
+        self.spec().concurrency_limit.max(1)
+    }
+
     /// Refresh and return readiness (a health probe, for impls that have one). The
-    /// run loop calls this at startup and whenever the whole fleet looks down.
+    /// run loop calls this at startup, on a timer
+    /// ([`RunConfig::probe_every`](crate::RunConfig::probe_every)) and whenever the
+    /// whole fleet looks down. An implementation must bound its own wait: a probe that
+    /// never returns is a worker whose state never changes.
     /// Default: a no-op that returns the current [`is_ready`](Worker::is_ready).
     async fn probe(&self) -> bool {
         self.is_ready()
@@ -122,7 +172,9 @@ pub trait Worker {
     /// Submit one item to the engine and return its result. The implementation
     /// owns the in-flight semaphore (= `concurrency_limit`) and the
     /// backoff-with-full-jitter retry; it returns `Err` only when retries are
-    /// exhausted (→ the caller dead-letters the item).
+    /// exhausted (→ the caller dead-letters the item) — or
+    /// [`ForgeError::WorkerUnavailable`] as soon as it knows the **endpoint** is what
+    /// failed (→ the caller hands the item back to the queue).
     async fn submit(&self, item: &Item) -> Result<ItemResult, ForgeError>;
 }
 
@@ -141,4 +193,28 @@ pub trait ResultStore {
     /// scan the file; object store: a sidecar manifest so this stays O(emitted)
     /// rather than re-reading object storage.)
     async fn emitted_ids(&self) -> Result<HashSet<String>, ForgeError>;
+}
+
+/// A pull reader over the terminal records a result store already holds, successes
+/// and dead-letters kept apart — the recovery seam `forge rebuild` drives.
+///
+/// This exists because [`ResultStore::emitted_ids`] is the wrong shape for recovery
+/// twice over: it merges `done` and `dead` into one set, and it materializes that set
+/// in RAM. A rebuild of a 50M-item run needs neither. Pages come out one bounded
+/// chunk at a time, so peak memory is the chunk, not the run.
+///
+/// A reader is a *snapshot in intent*: it is driven to exhaustion against a store
+/// nothing is writing to (the run whose checkpoint was lost is, by definition, not
+/// running). It makes no promise about a store being appended to concurrently.
+pub trait TerminalReader {
+    /// The next page of at most `max.max(1)` records. An **empty** page means the
+    /// store is exhausted; a short page does not, so the caller must loop until empty
+    /// rather than until short.
+    ///
+    /// `max` is clamped to 1 rather than honoured, because the alternatives are both
+    /// worse: returning an empty page for `max == 0` would read as exhaustion and
+    /// silently truncate a recovery, and erroring would push a check into every
+    /// caller for an argument none of them has a reason to pass. One record is the
+    /// smallest answer that still means "there is more".
+    async fn next_batch(&mut self, max: usize) -> Result<TerminalBatch, ForgeError>;
 }

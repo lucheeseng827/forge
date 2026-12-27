@@ -295,6 +295,7 @@ async fn run() -> anyhow::Result<()> {
             tracing::info!(
                 processed = stats.processed,
                 dead_lettered = stats.dead_lettered,
+                returned = stats.returned,
                 drained = stats.drained,
                 "forge-agent stopped"
             );

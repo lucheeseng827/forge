@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use forge_core::{now_ms, ForgeError, Item, ItemState, Queue, QueueCounts, Shard};
+use forge_core::{now_ms, ForgeError, Item, ItemState, Queue, QueueCounts, Shard, PROGRESS_EVERY};
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// SQLite-backed durable queue. Open it once and hand it to a `BatchRun`.
@@ -17,6 +17,41 @@ pub struct SqliteQueue {
     conn: Arc<Mutex<Connection>>,
     /// Advisory `leased_by` tag so a checkpoint shows which process holds a lease.
     coordinator_id: String,
+}
+
+/// The `last_error` written for a dead record whose reason the store could not
+/// supply (the object-store backend keeps the reason inside the result object, which
+/// a rebuild does not fetch). Deliberately a sentence an operator can act on, and
+/// deliberately not empty: `failure_breakdown` classifies `""` as if it were a real
+/// reason, and reporting "unknown" is the truthful answer.
+pub const SETTLED_NO_REASON: &str =
+    "dead-lettered by an earlier run; reason not recorded in the result store";
+
+/// What one [`SqliteQueue::settle`] call changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SettleReport {
+    /// Rows moved from `pending`/`leased` to `done`.
+    pub done: u64,
+    /// Rows moved from `pending`/`leased` to `dead_letter`.
+    pub dead: u64,
+    /// Rows that were already terminal, and so were left untouched. Non-zero on a
+    /// re-run of the same rebuild, which is how it stays idempotent.
+    pub already_terminal: u64,
+    /// Ids the store holds that this checkpoint has no row for — results whose
+    /// `custom_id` is not in the input the checkpoint was hydrated from. Not an
+    /// error, and not inserted; a count the caller is expected to surface, because
+    /// the usual cause is the wrong `--input` or two jobs sharing one result prefix.
+    pub not_in_queue: u64,
+}
+
+impl SettleReport {
+    /// Fold another call's report into this one, for a paged rebuild.
+    pub fn merge(&mut self, other: &SettleReport) {
+        self.done += other.done;
+        self.dead += other.dead;
+        self.already_terminal += other.already_terminal;
+        self.not_in_queue += other.not_in_queue;
+    }
 }
 
 /// The lease-state split behind [`SqliteQueue::resume_audit`] — the resume-readiness
@@ -75,6 +110,23 @@ fn open_err(path: &Path, e: rusqlite::Error) -> ForgeError {
 
 fn join_err(e: tokio::task::JoinError) -> ForgeError {
     ForgeError::Queue(format!("blocking task: {e}"))
+}
+
+/// How far back the speed of a run is measured: long enough to even out slow items, and
+/// short enough to follow a GPU that joins or dies.
+const PROGRESS_WINDOW_MS: i64 = 5 * 60 * 1000;
+
+/// A run this far behind on its samples has stopped, or was killed.
+const PROGRESS_STALE_MS: i64 = 4 * PROGRESS_EVERY.as_millis() as i64;
+
+/// Items per second over `(at, finished since the previous sample)`, oldest first.
+fn speed(samples: &[(i64, i64)], now_ms: i64) -> Option<f64> {
+    let (&(from, _), rest) = samples.split_first()?;
+    let &(to, _) = rest.last()?;
+    // The first sample only says where to measure from.
+    let finished: i64 = rest.iter().map(|(_, n)| n).sum();
+    let running = now_ms - to <= PROGRESS_STALE_MS;
+    (running && to > from && finished > 0).then(|| finished as f64 * 1000.0 / (to - from) as f64)
 }
 
 /// Status breakdown, given an already-locked connection. Shared by
@@ -185,6 +237,119 @@ pub fn snapshot_db(src: impl AsRef<Path>, dest: impl AsRef<Path>) -> Result<(), 
     Ok(())
 }
 
+/// Count the items in an existing checkpoint **without changing a byte of it**.
+///
+/// [`SqliteQueue::open`] is the wrong tool for looking: it applies the schema, runs
+/// the column migration, stamps the format version and switches the journal to WAL —
+/// all writes — so a caller that only wanted to *refuse* a path would have altered
+/// what sat there first. Worst on a populated checkpoint that predates version
+/// stamping, which would come out migrated by a command that then exits saying it
+/// left it alone; and on a file at that path that is not a forge checkpoint at all,
+/// which would get a forge schema written into it.
+///
+/// `SQLITE_OPEN_READ_ONLY` alone is not enough, which is why this reads the header
+/// first. A WAL-mode database needs its `-wal` and `-shm` files to be read, and SQLite
+/// *creates* them when they are missing and the directory is writable — even on a
+/// read-only connection, which then cannot clean them up. A checkpoint `forge run`
+/// closed cleanly is exactly that: WAL mode, no sidecars. So:
+///
+/// - not SQLite at all (the 16-byte magic is absent, or the file is shorter than its
+///   100-byte header) → `None`, without opening it;
+/// - rollback-journal mode → a read-only open, which creates nothing;
+/// - WAL mode with both sidecars present (a live run, or one that was killed) → a
+///   read-only open, which uses them and creates nothing new;
+/// - WAL mode with **no** sidecars (closed cleanly, so every page is in the main
+///   file) → an `immutable` open, which reads the main file alone, without locks,
+///   journal or shared memory;
+/// - WAL mode with only one sidecar → `None`: a lone `-wal` may hold pages an
+///   immutable open would not see, and a read-only open would create the `-shm`.
+///
+/// `Ok(None)` therefore means "something is there that this could not count without
+/// writing" — a non-SQLite or empty file, one without the items table, or that last
+/// case. Callers that refuse on existence refuse either way; `None` only changes what
+/// they can say.
+pub fn peek_counts(path: impl AsRef<Path>) -> Result<Option<QueueCounts>, ForgeError> {
+    use rusqlite::OpenFlags;
+    use std::io::Read as _;
+
+    let path = path.as_ref();
+    let mut header = [0u8; 100];
+    let readable = std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut header));
+    if readable.is_err() || &header[..16] != b"SQLite format 3\0" {
+        return Ok(None);
+    }
+    // Bytes 18 and 19: the file format write and read versions. 2 means WAL.
+    let wal = header[18] == 2 || header[19] == 2;
+    let side = |suffix: &str| {
+        let mut s = path.as_os_str().to_os_string();
+        s.push(suffix);
+        Path::new(&s).exists()
+    };
+    let opened = match (wal, side("-wal"), side("-shm")) {
+        (false, _, _) | (true, true, true) => {
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        }
+        (true, false, false) => Connection::open_with_flags(
+            immutable_uri(path),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        ),
+        (true, _, _) => return Ok(None),
+    };
+    let Ok(conn) = opened else {
+        return Ok(None);
+    };
+    conn.busy_timeout(std::time::Duration::from_secs(60))
+        .map_err(q)?;
+    Ok(counts_locked(&conn).ok())
+}
+
+/// `file:<path>?immutable=1`, percent-escaping what a SQLite URI path cannot carry
+/// as-is. Forward slashes throughout, which SQLite's URI parser accepts on Windows
+/// too (`file:C:/dir/state.db`). A backslash is a separator only on Windows.
+fn immutable_uri(path: &Path) -> String {
+    let mut out = String::from("file:");
+    for c in path.to_string_lossy().chars() {
+        match c {
+            // A separator on Windows; on Unix an ordinary file-name character, which must
+            // reach SQLite as itself rather than turn the URI into a different path.
+            '\\' if cfg!(windows) => out.push('/'),
+            '\\' => out.push_str("%5c"),
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3f"),
+            '#' => out.push_str("%23"),
+            c => out.push(c),
+        }
+    }
+    out.push_str("?immutable=1");
+    out
+}
+
+/// How long any statement waits for another process's lock before failing.
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Put the database in WAL mode, waiting for a concurrent opener if there is one.
+///
+/// `busy_timeout` does not cover this. The switch upgrades a read lock to an exclusive
+/// one, and SQLite answers a contended upgrade with `SQLITE_BUSY` at once, without
+/// calling the busy handler, because two connections doing it would wait on each other
+/// for ever. So two processes opening a **new** checkpoint together (`forge run` and a
+/// `forge status`, or a served batch and the first poll of it) could fail one of them.
+/// Asking again is the documented way out: the loser finds the mode already set.
+fn enter_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let deadline = std::time::Instant::now() + BUSY_TIMEOUT;
+    loop {
+        match conn.execute_batch("PRAGMA journal_mode = WAL;") {
+            Err(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            other => return other,
+        }
+    }
+}
+
 impl SqliteQueue {
     /// Open (creating if needed) the checkpoint DB at `path`, apply the
     /// crash-safety pragmas, and ensure the schema exists. This is the durable
@@ -201,10 +366,11 @@ impl SqliteQueue {
         // busy_timeout: ride out brief contention rather than erroring (a known
         // failure mode of batch tools sharing a SQLite file). synchronous=NORMAL: durable under WAL with
         // far fewer fsyncs than FULL.
+        conn.busy_timeout(BUSY_TIMEOUT)
+            .map_err(|e| open_err(path, e))?;
+        enter_wal(&conn).map_err(|e| open_err(path, e))?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA busy_timeout = 60000;
-             PRAGMA synchronous = NORMAL;
+            "PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;",
         )
         .map_err(|e| open_err(path, e))?;
@@ -241,8 +407,9 @@ impl SqliteQueue {
     /// replaces it). Recording the per-worker concurrency closes a real footgun: a
     /// bare `resume` used to silently fall back to the flag default, which against
     /// a small engine meant starting AIMD at a far-too-high ceiling — a 429 storm
-    /// that dead-letters valid items. Called once at startup — synchronous since
-    /// it's off the dispatch hot path.
+    /// that dead-letters valid items. `0` stands for "find each engine's cap" (`forge run
+    /// --concurrency auto`). Called once at startup — synchronous since it's off the
+    /// dispatch hot path.
     pub fn record_job(
         &self,
         input_uri: &str,
@@ -265,7 +432,8 @@ impl SqliteQueue {
     }
 
     /// The per-worker concurrency recorded by the original `run`, if this
-    /// checkpoint has one (`None` for checkpoints from older builds).
+    /// checkpoint has one (`None` for checkpoints from older builds). `0` as in
+    /// [`record_job`](Self::record_job).
     pub fn job_concurrency(&self) -> Result<Option<usize>, ForgeError> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
@@ -275,7 +443,40 @@ impl SqliteQueue {
         )
         .optional()
         .map_err(q)
-        .map(|v| v.flatten().map(|c| c.max(1) as usize))
+        .map(|v| v.flatten().map(|c| c.max(0) as usize))
+    }
+
+    /// Record the flags of this run that a `resume` does not take over, one per entry, so
+    /// that it can tell the operator what it was not given. Replaces what an earlier `run`
+    /// on this checkpoint recorded.
+    pub fn record_flags(&self, flags: &[String]) -> Result<(), ForgeError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![META_RUN_FLAGS, flags.join("\n")],
+        )
+        .map_err(q)?;
+        Ok(())
+    }
+
+    /// What [`record_flags`](Self::record_flags) recorded; empty for a checkpoint from an
+    /// older build.
+    pub fn run_flags(&self) -> Result<Vec<String>, ForgeError> {
+        let conn = self.conn.lock().unwrap();
+        let flags: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![META_RUN_FLAGS],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(q)?;
+        Ok(flags
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect())
     }
 
     /// The output path recorded by the original `run`, if this checkpoint has one.
@@ -289,6 +490,54 @@ impl SqliteQueue {
         .optional()
         .map_err(q)
         .map(Option::flatten)
+    }
+
+    /// Drop the samples older than `keep_from`, and add one for now.
+    async fn sample_progress(&self, finished: u64, keep_from: i64) -> Result<(), ForgeError> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || -> Result<(), ForgeError> {
+            let mut conn = conn.lock().unwrap();
+            let tx = conn.transaction().map_err(q)?;
+            tx.execute("DELETE FROM progress WHERE at < ?1", [keep_from])
+                .map_err(q)?;
+            tx.execute(
+                "INSERT INTO progress (at, finished) VALUES (?1, ?2)",
+                params![now_ms(), finished as i64],
+            )
+            .map_err(q)?;
+            tx.commit().map_err(q)
+        })
+        .await
+        .map_err(join_err)?
+    }
+
+    /// Items finished per second over the last few minutes, by whichever process is
+    /// running this checkpoint. `None` when none is, or when nothing has finished. Also
+    /// when it cannot be read: nobody should lose the counts for want of the speed.
+    pub async fn items_per_sec(&self) -> Option<f64> {
+        let read = self.read_speed().await;
+        read.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not read the run's speed");
+            None
+        })
+    }
+
+    async fn read_speed(&self) -> Result<Option<f64>, ForgeError> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || -> Result<Option<f64>, ForgeError> {
+            let conn = conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT at, finished FROM progress ORDER BY at")
+                .map_err(q)?;
+            let samples = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(q)?
+                .collect::<rusqlite::Result<Vec<(i64, i64)>>>()
+                .map_err(q)?;
+            Ok(speed(&samples, now_ms()))
+        })
+        .await
+        .map_err(join_err)?
     }
 
     /// Distribution of attempt counts over **terminal** items (done + dead-letter),
@@ -442,6 +691,108 @@ impl SqliteQueue {
         .map_err(join_err)?
     }
 
+    /// Mark named items terminal **without a lease** — the inverse of
+    /// [`requeue_dead`](Self::requeue_dead), and the write half of `forge rebuild`.
+    ///
+    /// Every other path to a terminal state is lease-fenced, because every other path
+    /// is a worker reporting on work it was given. This one is not a worker: it is an
+    /// operator replaying results a *previous* run already produced and a store
+    /// already holds, into a checkpoint that was lost. There is no lease to fence
+    /// against, so the fence is the status predicate instead.
+    ///
+    /// **What it will and will not move.** Only `pending` and `leased` rows move. A
+    /// row that is already terminal is left exactly as it is and counted as
+    /// `already_terminal`: re-running a rebuild must not overwrite a `done` row's
+    /// recorded attempts with a listing's silence, and must never turn a `done` row
+    /// into a `dead_letter` one. An id the queue does not hold at all is counted as
+    /// `not_in_queue` and is **not** inserted — the input file is the id universe, and
+    /// an id the store holds but the input does not is a mismatch the operator needs
+    /// told about (wrong `--input`, or results from another job sharing the prefix),
+    /// not a row to invent.
+    ///
+    /// `attempts` is taken from the record when it has one and left alone when it does
+    /// not, so a store that can only list ids does not report every recovered item as
+    /// having cost zero attempts. A dead record with no reason gets
+    /// [`SETTLED_NO_REASON`], so `failure_breakdown` classifies it as unknown rather
+    /// than reading a `NULL` as the empty string.
+    ///
+    /// One transaction for the whole call: a crash mid-rebuild leaves a checkpoint
+    /// whose settled set is a prefix of the store's pages, which the next rebuild — or
+    /// a `resume` — reads as "more work pending" and re-settles. Never a half-written
+    /// row.
+    pub async fn settle(
+        &self,
+        done: &[forge_core::TerminalRecord],
+        dead: &[forge_core::TerminalRecord],
+    ) -> Result<SettleReport, ForgeError> {
+        if done.is_empty() && dead.is_empty() {
+            return Ok(SettleReport::default());
+        }
+        let conn = Arc::clone(&self.conn);
+        let done = done.to_vec();
+        let dead = dead.to_vec();
+        tokio::task::spawn_blocking(move || -> Result<SettleReport, ForgeError> {
+            let mut guard = conn.lock().unwrap();
+            let tx = guard.transaction().map_err(q)?;
+            let mut rep = SettleReport::default();
+            {
+                // `COALESCE(?2, attempts)` is the "leave it alone" half: a NULL
+                // binding keeps whatever the row already had.
+                let mut set_done = tx
+                    .prepare(
+                        "UPDATE items
+                            SET status='done', attempts=COALESCE(?2, attempts),
+                                last_error=NULL, leased_until=NULL, leased_by=NULL
+                          WHERE custom_id=?1 AND status IN ('pending', 'leased')",
+                    )
+                    .map_err(q)?;
+                let mut set_dead = tx
+                    .prepare(
+                        "UPDATE items
+                            SET status='dead_letter', attempts=COALESCE(?2, attempts),
+                                last_error=?3, leased_until=NULL, leased_by=NULL
+                          WHERE custom_id=?1 AND status IN ('pending', 'leased')",
+                    )
+                    .map_err(q)?;
+                // Only consulted when an UPDATE moved nothing, to tell "already
+                // terminal" from "not in this input" — two very different answers for
+                // the operator, and the second one is a warning.
+                let mut present = tx
+                    .prepare("SELECT 1 FROM items WHERE custom_id=?1")
+                    .map_err(q)?;
+                for r in &done {
+                    let n = set_done
+                        .execute(params![r.custom_id, r.attempts])
+                        .map_err(q)?;
+                    if n > 0 {
+                        rep.done += 1;
+                    } else if present.exists(params![r.custom_id]).map_err(q)? {
+                        rep.already_terminal += 1;
+                    } else {
+                        rep.not_in_queue += 1;
+                    }
+                }
+                for r in &dead {
+                    let reason = r.last_error.as_deref().unwrap_or(SETTLED_NO_REASON);
+                    let n = set_dead
+                        .execute(params![r.custom_id, r.attempts, reason])
+                        .map_err(q)?;
+                    if n > 0 {
+                        rep.dead += 1;
+                    } else if present.exists(params![r.custom_id]).map_err(q)? {
+                        rep.already_terminal += 1;
+                    } else {
+                        rep.not_in_queue += 1;
+                    }
+                }
+            }
+            tx.commit().map_err(q)?;
+            Ok(rep)
+        })
+        .await
+        .map_err(join_err)?
+    }
+
     /// Breakdown of dead-lettered items by classified failure reason
     /// ([`classify_failure`](forge_core::classify_failure)), as `(reason, count)`
     /// most-common first — the "what's failing" signal for `forge status`. Scans only
@@ -499,6 +850,9 @@ const META_SCHEMA_VERSION: &str = "schema_version";
 /// Provenance: which forge wrote (or last opened) this checkpoint. Never read by the
 /// code — it is here for the operator reading a support ticket.
 const META_FORGE_VERSION: &str = "forge_version";
+
+/// The `meta` key carrying [`SqliteQueue::record_flags`].
+const META_RUN_FLAGS: &str = "run_flags";
 
 /// Read the recorded schema version, refuse a newer one, and stamp an unversioned
 /// checkpoint with the current version.
@@ -597,6 +951,13 @@ CREATE TABLE IF NOT EXISTS job (
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+
+-- Items finished between one sample and the next, for the last few minutes of the
+-- latest run. Read for its speed and by nothing else: losing it loses no work.
+CREATE TABLE IF NOT EXISTS progress (
+    at       INTEGER NOT NULL,                  -- epoch ms
+    finished INTEGER NOT NULL
 );
 
 -- Line-range bookkeeping for seek-resume ONLY (never a dependency unit).
@@ -863,6 +1224,33 @@ impl Queue for SqliteQueue {
         .map_err(join_err)?
     }
 
+    async fn release(
+        &self,
+        custom_id: &str,
+        attempt: u32,
+        error: &str,
+    ) -> Result<bool, ForgeError> {
+        let conn = Arc::clone(&self.conn);
+        let custom_id = custom_id.to_string();
+        let error = error.to_string();
+        tokio::task::spawn_blocking(move || -> Result<bool, ForgeError> {
+            let conn = conn.lock().unwrap();
+            // Lease-fenced like `ack`, so a stale holder cannot pull an item out from
+            // under the worker now running it. `attempts` stays: it is the generation.
+            let n = conn
+                .execute(
+                    "UPDATE items SET status='pending', last_error=?3,
+                            leased_until=NULL, leased_by=NULL
+                     WHERE custom_id=?1 AND status='leased' AND attempts=?2",
+                    params![custom_id, attempt, error],
+                )
+                .map_err(q)?;
+            Ok(n > 0)
+        })
+        .await
+        .map_err(join_err)?
+    }
+
     async fn counts(&self) -> Result<QueueCounts, ForgeError> {
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || -> Result<QueueCounts, ForgeError> {
@@ -917,6 +1305,15 @@ impl Queue for SqliteQueue {
         .await
         .map_err(join_err)?
     }
+
+    async fn start_progress(&self) -> Result<(), ForgeError> {
+        self.sample_progress(0, i64::MAX).await
+    }
+
+    async fn record_progress(&self, finished: u64) -> Result<(), ForgeError> {
+        self.sample_progress(finished, now_ms() - PROGRESS_WINDOW_MS)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -936,6 +1333,224 @@ mod tests {
             leased_by: None,
             last_error: None,
         }
+    }
+
+    fn rec(id: &str, attempts: Option<u32>, err: Option<&str>) -> forge_core::TerminalRecord {
+        forge_core::TerminalRecord {
+            custom_id: id.to_string(),
+            attempts,
+            last_error: err.map(|s| s.to_string()),
+        }
+    }
+
+    /// A backslash separates directories only on Windows. On Unix it is part of a file
+    /// name, and turning it into `/` would make the peek count a different file.
+    #[test]
+    fn immutable_uri_maps_backslashes_per_platform() {
+        let uri = immutable_uri(Path::new(r"run\state 100%.db"));
+        if cfg!(windows) {
+            assert_eq!(uri, "file:run/state 100%25.db?immutable=1");
+        } else {
+            assert_eq!(uri, "file:run%5cstate 100%25.db?immutable=1");
+        }
+    }
+
+    /// A checkpoint `forge run` closed cleanly is in WAL mode with no `-wal` or `-shm`
+    /// beside it. A read-only open would create both just to read it; `peek_counts`
+    /// must count it and leave the directory exactly as it found it. A lone `-wal`
+    /// cannot be read without writing, so that one is refused without counts.
+    #[tokio::test]
+    async fn peeking_a_cleanly_closed_wal_checkpoint_creates_no_sidecars() {
+        let dir = std::env::temp_dir().join(format!("forge-peek-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("state.db");
+        {
+            let q = SqliteQueue::open(&db).unwrap();
+            q.enqueue(&[item("a"), item("b")]).await.unwrap();
+        }
+        let side = |s: &str| dir.join(format!("state.db{s}"));
+        let mut header = [0u8; 20];
+        std::io::Read::read_exact(&mut std::fs::File::open(&db).unwrap(), &mut header).unwrap();
+        assert_eq!(header[18], 2, "the fixture must be a WAL-mode checkpoint");
+        assert!(
+            !side("-wal").exists() && !side("-shm").exists(),
+            "closed cleanly"
+        );
+        let before = std::fs::read(&db).unwrap();
+
+        let counts = peek_counts(&db)
+            .unwrap()
+            .expect("a checkpoint it can count");
+        assert_eq!(counts.pending, 2);
+        assert!(!side("-wal").exists(), "no -wal was created");
+        assert!(!side("-shm").exists(), "no -shm was created");
+        assert_eq!(
+            std::fs::read(&db).unwrap(),
+            before,
+            "and not a byte changed"
+        );
+
+        std::fs::write(side("-wal"), b"").unwrap();
+        assert!(
+            peek_counts(&db).unwrap().is_none(),
+            "a lone -wal is not guessed at"
+        );
+        assert!(!side("-shm").exists(), "and still nothing is created");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The core of `forge rebuild`: results a store still holds become terminal rows
+    /// in a checkpoint that never ran them, without a lease to fence against.
+    #[tokio::test]
+    async fn settle_marks_recovered_results_terminal_and_keeps_the_two_legs_apart() {
+        let q = SqliteQueue::open_in_memory().unwrap();
+        q.enqueue(&[item("a"), item("b"), item("c")]).await.unwrap();
+
+        let r = q
+            .settle(
+                &[rec("a", Some(1), None)],
+                &[rec("b", Some(3), Some("boom"))],
+            )
+            .await
+            .unwrap();
+        assert_eq!((r.done, r.dead), (1, 1));
+        assert_eq!((r.already_terminal, r.not_in_queue), (0, 0));
+
+        let c = q.counts().await.unwrap();
+        assert_eq!((c.done, c.dead, c.pending), (1, 1, 1), "c is still to run");
+
+        // The recovered attempt counts and the dead reason land on the rows, so a
+        // rebuilt checkpoint's `status` output is about the work that was really done
+        // rather than about the rebuild.
+        assert_eq!(q.attempt_histogram().await.unwrap(), vec![(1, 1), (3, 1)]);
+        let failures = q.failure_breakdown().await.unwrap();
+        assert_eq!(failures.len(), 1, "one dead row, one reason: {failures:?}");
+        // `failure_breakdown` groups reasons into categories, so the count above only
+        // proves one category exists. This proves the recovered TEXT reached row `b`.
+        let dead = q.dead_letters().await.unwrap();
+        assert!(
+            dead.contains(&("b".to_string(), Some("boom".to_string()))),
+            "the recovered reason must land on its own row verbatim: {dead:?}"
+        );
+    }
+
+    /// A rebuild may be re-run (a second recovery attempt, or a store page replayed
+    /// after a crash). It must never overwrite a terminal row — least of all turn a
+    /// paid-for `done` into a `dead_letter`.
+    #[tokio::test]
+    async fn settle_never_rewrites_a_row_that_is_already_terminal() {
+        let q = SqliteQueue::open_in_memory().unwrap();
+        q.enqueue(&[item("a")]).await.unwrap();
+        q.settle(&[rec("a", Some(2), None)], &[]).await.unwrap();
+
+        // Same id offered again, and offered as a dead-letter this time.
+        let r = q
+            .settle(&[rec("a", Some(9), None)], &[rec("a", Some(9), Some("no"))])
+            .await
+            .unwrap();
+        assert_eq!((r.done, r.dead), (0, 0));
+        assert_eq!(r.already_terminal, 2);
+
+        let c = q.counts().await.unwrap();
+        assert_eq!((c.done, c.dead), (1, 0), "it stays done");
+        assert_eq!(
+            q.attempt_histogram().await.unwrap(),
+            vec![(2, 1)],
+            "and keeps the attempt count the first pass recovered"
+        );
+    }
+
+    /// The input file is the id universe. A result whose id is not in it is a mismatch
+    /// to report — the wrong `--input`, or two jobs sharing one result prefix — not a
+    /// row to invent, because an invented row has no request body to re-run.
+    #[tokio::test]
+    async fn settle_does_not_invent_a_row_for_an_id_the_input_never_had() {
+        let q = SqliteQueue::open_in_memory().unwrap();
+        q.enqueue(&[item("a")]).await.unwrap();
+
+        let r = q
+            .settle(&[rec("a", None, None)], &[rec("ghost", None, Some("x"))])
+            .await
+            .unwrap();
+        assert_eq!((r.done, r.not_in_queue), (1, 1));
+        assert_eq!(q.counts().await.unwrap().total(), 1);
+    }
+
+    /// A store that can only list ids (the object-store backend) supplies no attempt
+    /// count. The row must keep its own rather than be told the work cost zero.
+    #[tokio::test]
+    async fn settle_leaves_attempts_alone_when_the_store_cannot_supply_them() {
+        let q = SqliteQueue::open_in_memory().unwrap();
+        q.enqueue(&[item("a"), item("b")]).await.unwrap();
+        // `a` was leased and had already burned two attempts when the lease was lost.
+        {
+            let conn = q.conn.lock().unwrap();
+            conn.execute("UPDATE items SET attempts=2 WHERE custom_id='a'", [])
+                .unwrap();
+        }
+
+        q.settle(&[rec("a", None, None)], &[rec("b", None, None)])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            q.attempt_histogram().await.unwrap(),
+            vec![(0, 1), (2, 1)],
+            "a keeps its 2; b, which never ran here, keeps its 0"
+        );
+        // And a dead row with no reason gets a stated one, not a NULL that
+        // `failure_breakdown` would read as an empty string.
+        let reason: Option<String> = {
+            let conn = q.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT last_error FROM items WHERE custom_id='b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(reason.as_deref(), Some(SETTLED_NO_REASON));
+    }
+
+    /// An orphaned lease is the common case after an interruption: the item was out
+    /// with a worker that died, but the store shows the worker did finish it.
+    #[tokio::test]
+    async fn settle_clears_a_lease_as_well_as_the_status() {
+        let q = SqliteQueue::open_in_memory().unwrap();
+        q.enqueue(&[item("a")]).await.unwrap();
+        let leased = q.lease(1, Duration::from_secs(60)).await.unwrap();
+        assert_eq!(leased.len(), 1);
+        assert_eq!(q.counts().await.unwrap().leased, 1);
+
+        let r = q.settle(&[rec("a", Some(1), None)], &[]).await.unwrap();
+        assert_eq!(r.done, 1);
+
+        let c = q.counts().await.unwrap();
+        assert_eq!((c.leased, c.done), (0, 1));
+        let held: (Option<i64>, Option<String>) = {
+            let conn = q.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT leased_until, leased_by FROM items WHERE custom_id='a'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            held,
+            (None, None),
+            "the stale lease must not be left behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_of_nothing_is_a_no_op() {
+        let q = SqliteQueue::open_in_memory().unwrap();
+        q.enqueue(&[item("a")]).await.unwrap();
+        assert_eq!(q.settle(&[], &[]).await.unwrap(), SettleReport::default());
+        assert_eq!(q.counts().await.unwrap().pending, 1);
     }
 
     #[test]
@@ -995,6 +1610,60 @@ mod tests {
     }
 
     #[test]
+    fn speed_is_measured_between_samples_and_only_while_a_run_is_working() {
+        let run = [(10_000, 999), (15_000, 50), (20_000, 0), (25_000, 100)];
+        assert_eq!(speed(&run, 25_000), Some(10.0), "150 in 15 s");
+        assert_eq!(
+            speed(&run, 45_000),
+            Some(10.0),
+            "a late sample is not a stop"
+        );
+        assert_eq!(speed(&run, 45_001), None, "stopped or killed");
+        assert_eq!(
+            speed(&[(0, 0), (5_000, 0)], 5_000),
+            None,
+            "stuck: no finish time"
+        );
+        assert_eq!(speed(&run[..1], 10_000), None, "only just started");
+        assert_eq!(speed(&[], 0), None);
+    }
+
+    #[tokio::test]
+    async fn a_new_run_forgets_the_speed_of_the_last_one() {
+        let q = SqliteQueue::open_in_memory().unwrap();
+        assert_eq!(q.items_per_sec().await, None);
+        let at = |ago: i64, n: i64| {
+            let conn = q.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO progress (at, finished) VALUES (?1, ?2)",
+                [now_ms() - ago, n],
+            )
+            .unwrap();
+        };
+        at(PROGRESS_WINDOW_MS + 60_000, 1_000_000);
+        at(100_000, 0);
+        q.record_progress(400).await.unwrap();
+        // The sample from before the window went, so this is 400 over 100 s.
+        let speed = q.items_per_sec().await.unwrap();
+        assert!((3.9..=4.0).contains(&speed), "{speed}");
+
+        q.start_progress().await.unwrap();
+        assert_eq!(q.items_per_sec().await, None);
+    }
+
+    #[tokio::test]
+    async fn a_speed_that_cannot_be_read_is_unknown_and_not_an_error() {
+        let q = SqliteQueue::open_in_memory().unwrap();
+        q.conn
+            .lock()
+            .unwrap()
+            .execute("DROP TABLE progress", [])
+            .unwrap();
+        assert!(q.read_speed().await.is_err());
+        assert_eq!(q.items_per_sec().await, None);
+    }
+
+    #[test]
     fn job_metadata_roundtrip() {
         let q = SqliteQueue::open_in_memory().unwrap();
         assert_eq!(q.job_output_uri().unwrap(), None);
@@ -1006,6 +1675,13 @@ mod tests {
         q.record_job("in.jsonl", "other.jsonl", 16).unwrap();
         assert_eq!(q.job_output_uri().unwrap().as_deref(), Some("other.jsonl"));
         assert_eq!(q.job_concurrency().unwrap(), Some(16));
+
+        assert!(q.run_flags().unwrap().is_empty());
+        let flags = ["--yield".to_string(), "--engine-priority 7".to_string()];
+        q.record_flags(&flags).unwrap();
+        assert_eq!(q.run_flags().unwrap(), flags);
+        q.record_flags(&[]).unwrap();
+        assert!(q.run_flags().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1497,6 +2173,31 @@ mod tests {
             .all(|(_, e)| e.as_deref() == Some("retries exhausted: timeout")));
         let ids: Vec<&str> = listed.iter().map(|(i, _)| i.as_str()).collect();
         assert_eq!(ids, vec!["x", "y"]);
+    }
+
+    #[tokio::test]
+    async fn release_hands_an_item_back_and_is_lease_fenced() {
+        let q = SqliteQueue::open_in_memory().unwrap();
+        q.enqueue(&[item("a"), item("b")]).await.unwrap();
+        let first = q.lease(1, Duration::from_secs(300)).await.unwrap();
+        assert_eq!((first[0].custom_id.as_str(), first[0].attempts), ("a", 1));
+
+        assert!(q.release("a", 1, "request error: refused").await.unwrap());
+        let c = q.counts().await.unwrap();
+        assert_eq!((c.pending, c.leased, c.dead), (2, 0, 0));
+
+        // Ahead of fresh work, on a new generation: `attempts` is what bounds how many
+        // workers one item may take down, so a release must not refund it.
+        let again = q.lease(1, Duration::from_secs(300)).await.unwrap();
+        assert_eq!((again[0].custom_id.as_str(), again[0].attempts), ("a", 2));
+
+        // The first holder is stale now. Its late release must not pull the item out
+        // from under the second.
+        assert!(!q.release("a", 1, "late").await.unwrap());
+        assert_eq!(q.counts().await.unwrap().leased, 1);
+        assert!(q.ack("a", 2).await.unwrap());
+        assert!(!q.release("a", 2, "after done").await.unwrap());
+        assert_eq!(q.counts().await.unwrap().done, 1);
     }
 
     #[tokio::test]

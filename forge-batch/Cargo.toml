@@ -31,4 +31,4 @@ tiny_http = "0.12"
 # Drive the batch server over a real ephemeral socket in the integration test — the
 # same reqwest the OSS agent transport already pulls into the graph (dev-only).
 reqwest = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net"] }

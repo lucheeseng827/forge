@@ -8,7 +8,7 @@ image:
   # v0.3.0 or later reads the API key from FORGE_API_KEY. An older tag, or one the
   # chart cannot read as a version, also gets it as `--api-key`: see
   # serveBatch.apiKeyArg.
-  tag: "v0.3.0"
+  tag: "v0.4.0"
   pullPolicy: IfNotPresent
 
 # ── serve-batch: the long-running OpenAI Batch REST front door ────────────────
@@ -22,7 +22,7 @@ serveBatch:
   workers:
     - http://vllm-0.engines.svc:8000
   engine: vllm               # vllm | sglang | llamacpp | router (probe shape only)
-  concurrency: 8             # per-worker in-flight cap = the engine's own knob
+  concurrency: 8             # per-worker in-flight cap = the engine's own knob, or auto
   # Bearer auth for every route except /v1/health.
   # Either inline (goes into a chart-managed Secret)…
   apiKey: ""

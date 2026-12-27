@@ -16,26 +16,7 @@ run them: it owns the work queue, sharding, lease/retry, checkpoint, and result
 aggregation — and nothing else. It never runs inference and never provisions
 GPUs; your engines stay where they are, and the boxes on the right are yours.
 
-```
-   CLIENTS                   FORGE                      WORKER FLEET
-   (submit a batch)          (this image)               (run the inference)
-
- ┌──────────────┐
- │ OpenAI SDK   │  /v1/files · /v1/batches ─┐
- │ (serve-batch)│                           │
- └──────────────┘                           │    ┌──────────────┐    ┌──────────────────┐
- ┌──────────────┐                           │    │  forge       │    │ vLLM / SGLang    │
- │ forge CLI    │  run·resume·verify·cost ──┼──▶ │  queue·lease │──▶ │ llama.cpp/Ollama │
- │ (JSONL)      │                           │    │  retry·ckpt  │ ◀──│ (your spot GPUs) │
- └──────────────┘                           │    │  aggregate   │    └──────────────────┘
- ┌──────────────┐        ┌──────────────┐   │    └──────┬───────┘    ┌──────────────────┐
- │ your app     │  ────▶ │  forge-core  │ ◀─┘           │       ───▶ │ …or hosted APIs  │
- │ (embed lib)  │        │  fan-out     │               │            │ OpenAI·Anthropic │
- └──────────────┘        └──────────────┘               │            └──────────────────┘
-                                                         │  OpenAI-compatible HTTP
-                          results.jsonl + dead-letter  ◀─┤
-                          checkpoint state.db (SQLite/redb)  ·  or S3/GCS/Azure results
-```
+![forge takes batches from the OpenAI SDK, its CLI or an app embedding forge-core, shards them into a durable queue it leases to your OpenAI-compatible engines or hosted OpenAI and Anthropic APIs, retries and checkpoints every result, and writes results.jsonl with a dead-letter file locally or to S3, GCS or Azure.](https://mancube.net/assets/dockerhub/forge.svg)
 
 - **Upstream** — whoever submits work: unmodified OpenAI-SDK code against the
   `serve-batch` REST front door (`/v1/files`, `/v1/batches`), the `forge` CLI on a
@@ -52,8 +33,64 @@ GPUs; your engines stay where they are, and the boxes on the right are yours.
 
 | Tag | What |
 |---|---|
-| `latest`, `v0.3.0` | multi-arch manifest: `linux/amd64` + `linux/arm64` |
-| `v0.3.0-amd64`, `v0.3.0-arm64` (and prior versions) | pinned single-arch |
+| `latest`, `v0.4.0` | multi-arch manifest: `linux/amd64` + `linux/arm64` |
+| `v0.4.0-amd64`, `v0.4.0-arm64` (and prior versions) | pinned single-arch |
+
+Pin a version tag (`mancube/forge:v0.4.0`) in anything you deploy; `latest` moves.
+
+## What's new
+
+**v0.4.0** — forge looks after the fleet it is given.
+
+- **Breaking:** `serve-batch` times (`created_at` and every other `*_at`) are now Unix
+  seconds, as in the OpenAI API. They were milliseconds.
+- **A GPU that dies mid-run no longer takes good work with it.** Its items go to the other
+  workers, and it is used again once it answers. If the whole fleet goes, the run stops
+  with everything unfinished ready for `forge resume`.
+- **Several batches no longer overrun one engine:** they share its limit.
+- **`forge fleet`** shows which endpoints answer, what they serve and how busy they are,
+  without sending any inference.
+- **A finish time** in `forge status` and on each served batch.
+- **Opt-in: `--concurrency auto`** finds each engine's limit, and **`--yield`** makes room
+  when other people use the same GPUs. Both have only been run against a simulated engine,
+  never a real GPU, so try them on one worker first.
+- **`forge rebuild`** recovers a lost checkpoint from the results you still have.
+- **`forge cost --by model|worker`**, and `forge-agent` is now in this image
+  (`--entrypoint /forge-agent`).
+- Checkpoints and data from v0.3.0 carry on where they were.
+
+**v0.3.0** — both servers are safe to bind beyond loopback, and the OpenAI front
+door does what SDK code expects, mid-run included.
+
+- **Breaking:** `forge-agent serve` refuses a non-loopback `--bind` without
+  `FORGE_COORDINATOR_TOKEN` (set it on the coordinator and every agent), unless you
+  pass `--insecure-no-auth`. Keep agents and coordinator on the same minor.
+- **Authenticated coordinator wire:** bearer token checked in constant time before the
+  body is read; request bodies capped at 64 MiB.
+- **Mid-run results:** `GET /v1/batches/{id}/results` streams every finished line with
+  a tailing cursor, including from cancelled and failed batches.
+- **`GET /v1/files` and `DELETE /v1/files/{id}`**, so `files.list()` / `files.delete()`
+  work; `batches.list()` now paginates and ends.
+- **`serve-batch` reads its key from `FORGE_API_KEY`**, keeping it out of the process
+  list; a blank key is a startup error.
+- **Cancel matches OpenAI:** `cancelling` until the run has stopped, then `cancelled`.
+- **Security:** fixed unauthenticated requests that could abort or freeze either server
+  (oversized declared bodies, chunked-body smuggling, connection resets, descriptor
+  exhaustion) via a patched HTTP layer. It still has no read timeouts, so front any
+  port an untrusted network can reach with a reverse proxy.
+- **Lower memory:** finalizing a batch streams its output instead of holding it in RAM.
+- Helm chart `0.3.0` passes the key as `FORGE_API_KEY` and defaults to this image.
+
+**v0.2.1**
+
+- Queue leasing no longer sorts the whole pending set per item: **7.7 → 2,830
+  items/s** at 1M items.
+- `forge-agent run` exits once the queue drains, so spot boxes are released instead of
+  idling.
+- The image ships a `/data` owned by its user, and an unwritable checkpoint directory
+  says so; the quick starts below run as the directory's owner.
+
+Full history: [CHANGELOG.md](https://github.com/lucheeseng827/forge/blob/main/CHANGELOG.md).
 
 ## Quick start — run a batch
 
@@ -61,7 +98,7 @@ GPUs; your engines stay where they are, and the boxes on the right are yours.
 # input.jsonl: one OpenAI Batch-format request per line, keyed by custom_id
 docker run --rm --network host --user "$(id -u):$(id -g)" \
   -v "$PWD:/work" -w /work \
-  mancube/forge:v0.3.0 \
+  mancube/forge:v0.4.0 \
   run --input input.jsonl \
       --workers http://gpu1:8000,http://gpu2:8000 \
       --engine vllm --concurrency 256 \
@@ -73,23 +110,22 @@ Kill it mid-run (or lose the box) and run the same command again — it
 re-run, and `verify` proves every input id reached a terminal result.
 
 ```sh
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work mancube/forge:v0.3.0 \
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work mancube/forge:v0.4.0 \
   status --checkpoint state.db          # counts, success rate, failure mix
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work mancube/forge:v0.3.0 \
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work mancube/forge:v0.4.0 \
   verify --input input.jsonl --results results.jsonl
 ```
 
 `--user` runs the container as the owner of the directory you mount. The image's
 own user (uid `65532`) owns nothing on your machine or a CI runner, so without it
 forge cannot create its checkpoint there and stops with
-`unable to open database file`. Later images also say which directory is not
-writable.
+`unable to open database file`, naming the directory.
 
 ## Quick start — the OpenAI Batch REST front door
 
 ```sh
 docker run --rm -p 8080:8080 -v forge-data:/data -e FORGE_API_KEY \
-  mancube/forge:v0.3.0 \
+  mancube/forge:v0.4.0 \
   serve-batch --listen 0.0.0.0:8080 --data-dir /data \
     --workers http://gpu1:8000 --engine vllm --concurrency 256
 ```
@@ -111,7 +147,7 @@ unauthenticated liveness route; everything else requires the bearer key.
 The chart is published as an OCI artifact right beside this image:
 
 ```sh
-helm install forge oci://registry-1.docker.io/mancube/forge-chart --version 0.3.0 \
+helm install forge oci://registry-1.docker.io/mancube/forge-chart --version 0.4.0 \
   --set 'serveBatch.workers={http://vllm-0.engines.svc:8000}' \
   --set 'serveBatch.apiKey=<bearer key>'
 ```
@@ -126,7 +162,8 @@ resumes. It defaults to this image.
 
 - `--concurrency` must match each engine's own limit (vLLM `--max-num-seqs`,
   SGLang `--max-running-requests`, llama-server `--parallel`) — it is the
-  ceiling of forge's adaptive (AIMD) limiter, not a wish.
+  ceiling of forge's adaptive (AIMD) limiter, not a wish. `--concurrency auto` finds it
+  for you (new in v0.4.0).
 - Measured coordinator footprint: ~10 MB RSS, <1% of one core while saturating
   a multi-node fleet — see
   [BENCHMARKS.md](https://github.com/lucheeseng827/forge/blob/main/BENCHMARKS.md).

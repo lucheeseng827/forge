@@ -93,7 +93,7 @@ async fn run_and_resume_to_object_store() {
     let cost = tokio::process::Command::new(env!("CARGO_BIN_EXE_forge"))
         .args(["cost", "--results"])
         .arg(&out_url)
-        .arg("--json")
+        .args(["--by", "worker", "--json"])
         .output()
         .await
         .expect("spawn forge cost");
@@ -105,6 +105,9 @@ async fn run_and_resume_to_object_store() {
     let cost_json: serde_json::Value = serde_json::from_slice(&cost.stdout).expect("cost json");
     assert_eq!(cost_json["items"].as_u64(), Some(N as u64));
     assert_eq!(cost_json["total_tokens"].as_u64(), Some((N * 4) as u64));
+    assert_eq!(cost_json["lines"].as_array().map(Vec::len), Some(1));
+    assert_eq!(cost_json["lines"][0]["name"], "w0");
+    assert_eq!(cost_json["lines"][0]["total_tokens"], (N * 4) as u64);
 
     // `forge verify` proves every input id has a terminal object (bounded-RAM sweep over
     // the dumped manifest — done AND dead ids).
@@ -127,6 +130,150 @@ async fn run_and_resume_to_object_store() {
     assert_eq!(verify_json["missing"].as_u64(), Some(0), "nothing missing");
     assert_eq!(verify_json["emitted_ids"].as_u64(), Some(N as u64));
     assert_eq!(verify_json["complete"].as_bool(), Some(true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `forge rebuild` over object-store results: recover a lost checkpoint by listing
+/// the `done/` and `dead/` prefixes, then resume into the SAME job prefix.
+///
+/// The prefix is the whole point of doing this end to end. The object-store job id is
+/// derived from the checkpoint's file stem, so a rebuild into a differently-named
+/// checkpoint would send the rest of the run to a second prefix and leave every later
+/// `cost`/`verify`/`rebuild` refusing the output as ambiguous. Both halves are
+/// asserted: the mismatch is refused, and the matching name resumes in place.
+#[tokio::test]
+async fn rebuild_and_resume_over_object_store_results() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}
+        })))
+        .mount(&server)
+        .await;
+
+    let dir = std::env::temp_dir().join(format!("forge-objrebuild-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let out_root = dir.join("obj");
+    let out_url = format!("file://{}", out_root.display());
+    let checkpoint = dir.join("state.db"); // → object job id "state"
+
+    // A past run over the first half of the input.
+    let half = dir.join("half.jsonl");
+    let full = dir.join("full.jsonl");
+    let line = |i: usize| {
+        format!(
+            "{{\"custom_id\":\"req-{i:04}\",\"url\":\"/v1/chat/completions\",\
+             \"body\":{{\"model\":\"m\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}}}\n"
+        )
+    };
+    std::fs::write(&half, (0..4).map(line).collect::<String>()).unwrap();
+    std::fs::write(&full, (0..N).map(line).collect::<String>()).unwrap();
+
+    let run = tokio::process::Command::new(env!("CARGO_BIN_EXE_forge"))
+        .args(["run", "--input"])
+        .arg(&half)
+        .arg("--out")
+        .arg(&out_url)
+        .arg("--checkpoint")
+        .arg(&checkpoint)
+        .args(["--workers", &server.uri()])
+        .output()
+        .await
+        .expect("spawn forge run");
+    assert!(
+        run.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let done_dir = out_root.join("results").join("state").join("done");
+    let done_count = || {
+        std::fs::read_dir(&done_dir)
+            .map(|rd| rd.count())
+            .unwrap_or(0)
+    };
+    assert_eq!(done_count(), 4);
+
+    // The disaster.
+    std::fs::remove_file(&checkpoint).unwrap();
+
+    // A rebuild under the wrong checkpoint name is refused as a usage error, because
+    // the resume would write to results/rebuilt/ instead of results/state/.
+    let wrong = tokio::process::Command::new(env!("CARGO_BIN_EXE_forge"))
+        .args(["rebuild", "--input"])
+        .arg(&full)
+        .arg("--out")
+        .arg(&out_url)
+        .arg("--checkpoint")
+        .arg(dir.join("rebuilt.db"))
+        .output()
+        .await
+        .expect("spawn forge rebuild");
+    assert_eq!(wrong.status.code(), Some(3), "a split job is a usage error");
+    let err = String::from_utf8_lossy(&wrong.stderr);
+    assert!(
+        err.contains("results/state/") && err.contains("state.db"),
+        "the refusal must name the prefix and the file name to use; got: {err}"
+    );
+    assert!(
+        !dir.join("rebuilt.db").exists(),
+        "a refused rebuild must leave no checkpoint behind"
+    );
+
+    // The same rebuild under the right name recovers the four and leaves four to run.
+    let rebuild = tokio::process::Command::new(env!("CARGO_BIN_EXE_forge"))
+        .args(["rebuild", "--input"])
+        .arg(&full)
+        .arg("--out")
+        .arg(&out_url)
+        .arg("--checkpoint")
+        .arg(&checkpoint)
+        .arg("--json")
+        .output()
+        .await
+        .expect("spawn forge rebuild");
+    assert_eq!(rebuild.status.code(), Some(2), "work remains → resume");
+    let r: serde_json::Value = serde_json::from_slice(&rebuild.stdout).expect("rebuild json");
+    assert_eq!(r["hydrated"].as_u64(), Some(N as u64));
+    assert_eq!(r["recovered_done"].as_u64(), Some(4));
+    assert_eq!(r["recovered_dead"].as_u64(), Some(0));
+    assert_eq!(r["not_in_input"].as_u64(), Some(0));
+    assert_eq!(r["pending"].as_u64(), Some((N - 4) as u64));
+
+    // And the resume finishes the job into the SAME prefix: N objects under one job,
+    // which is what keeps `verify` able to read it.
+    let resume = tokio::process::Command::new(env!("CARGO_BIN_EXE_forge"))
+        .args(["resume", "--checkpoint"])
+        .arg(&checkpoint)
+        .args(["--workers", &server.uri()])
+        .output()
+        .await
+        .expect("spawn forge resume");
+    assert!(
+        resume.status.success(),
+        "resume failed: {}",
+        String::from_utf8_lossy(&resume.stderr)
+    );
+    assert_eq!(done_count(), N, "one prefix, every id terminal");
+
+    let verify = tokio::process::Command::new(env!("CARGO_BIN_EXE_forge"))
+        .args(["verify", "--input"])
+        .arg(&full)
+        .arg("--results")
+        .arg(&out_url)
+        .arg("--json")
+        .output()
+        .await
+        .expect("spawn forge verify");
+    let v: serde_json::Value = serde_json::from_slice(&verify.stdout).expect("verify json");
+    assert_eq!(v["complete"].as_bool(), Some(true));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

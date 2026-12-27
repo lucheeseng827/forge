@@ -10,6 +10,8 @@
 //! supply the GPU spend for the spot-side numbers, and the online baseline for the
 //! savings line. We never invent prices — the caller names them.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 
 use crate::types::TokenUsage;
@@ -38,6 +40,28 @@ impl UsageTotals {
         self.reasoning_tokens += u.reasoning_tokens;
         self.prompt_tokens += u.prompt_tokens;
         self.completion_tokens += u.completion_tokens;
+    }
+}
+
+/// The same usage split two ways. Each split adds up to the total. A result that does not
+/// name its model or worker is under `""`, so that it is counted and not lost.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageSplit {
+    /// By the `model` in the response: what answered, which a gateway may have chosen.
+    pub by_model: BTreeMap<String, UsageTotals>,
+    pub by_worker: BTreeMap<String, UsageTotals>,
+}
+
+impl UsageSplit {
+    /// Fold one item's usage in.
+    pub fn add(&mut self, model: Option<&str>, worker: Option<&str>, u: &TokenUsage) {
+        for (split, name) in [(&mut self.by_model, model), (&mut self.by_worker, worker)] {
+            let name = name.unwrap_or_default();
+            match split.get_mut(name) {
+                Some(totals) => totals.add(u),
+                None => split.entry(name.to_string()).or_default().add(u),
+            }
+        }
     }
 }
 

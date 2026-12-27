@@ -30,3 +30,7 @@ arrow-schema = { workspace = true, optional = true }
 default = []
 object_store = ["dep:object_store", "dep:url", "dep:bytes", "dep:futures-util", "dep:tokio-util"]
 parquet = ["dep:parquet", "dep:arrow-array", "dep:arrow-schema"]
+
+[dev-dependencies]
+# Only for a test store that refuses HEAD; already in the lockfile via object_store.
+async-trait = "0.1"

@@ -26,7 +26,7 @@ HOST = os.environ.get("ENGINE_SIM_HOST", "127.0.0.1")
 
 slots = threading.Semaphore(CAP)
 lock = threading.Lock()
-stats = {"served": 0, "rejected_429": 0, "waiting": 0, "peak_wait": 0}
+stats = {"served": 0, "rejected_429": 0, "running": 0, "waiting": 0, "peak_wait": 0}
 
 
 class H(BaseHTTPRequestHandler):
@@ -50,11 +50,11 @@ class H(BaseHTTPRequestHandler):
                 body = json.dumps(stats).encode()
             self._reply(200, body)
             return
-        # /health (+ pseudo /metrics with a vLLM-style waiting gauge)
+        # /health (+ pseudo /metrics with vLLM's two queue gauges)
         if self.path == "/metrics":
             with lock:
-                w = stats["waiting"]
-            body = f"vllm:num_requests_waiting {w}\n".encode()
+                r, w = stats["running"], stats["waiting"]
+            body = f"vllm:num_requests_running {r}\nvllm:num_requests_waiting {w}\n".encode()
             self.send_response(200)
             self.send_header("content-type", "text/plain")
             self.send_header("content-length", str(len(body)))
@@ -80,9 +80,12 @@ class H(BaseHTTPRequestHandler):
             slots.acquire()
             with lock:
                 stats["waiting"] -= 1
+                stats["running"] += 1
             # decode time: base +- 30% jitter
             time.sleep((BASE_MS / 1000.0) * random.uniform(0.7, 1.3))
         finally:
+            with lock:
+                stats["running"] -= 1
             slots.release()
 
         prompt_toks = random.randint(180, 420)

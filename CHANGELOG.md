@@ -6,6 +6,209 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-27
+
+forge now looks after the fleet it is given. A GPU that dies mid-run no longer takes good
+work with it, `forge fleet` shows what you have before you spend on it, and a run says
+when it will finish. New and opt-in: forge can find each engine's limit by itself, and
+make room for other people on the same GPUs.
+
+**Upgrading:** replace the binary, image or chart. Checkpoints and `serve-batch` data
+from 0.3.0 carry on where they were. One thing to check first: batch and file times are
+now in seconds.
+
+### Breaking
+
+- **`serve-batch` times are now Unix seconds**, as in the API it implements. They were
+  milliseconds, so an OpenAI client read `created_at` as a date tens of thousands of years
+  away. This covers every `*_at` of a batch and a file. If you divided by 1000, stop.
+  Files on disk are unchanged.
+- The rest is for library users only; none of it breaks the CLI, the file formats or the
+  agent protocol. `ForgeError` gains `WorkerUnavailable`, `RunConfig` gains `probe_every`,
+  `AgentStats` gains `returned`, and `HttpFleet::new` returns a `Result`. The `Queue`
+  and `Worker` traits gain `release` and `window`, both with defaults. `Queue` also gains
+  `start_progress` and `record_progress`, with defaults, `BatchObject` gains
+  `expires_at` and `projection`, and `UsageRead` gains `split`. `WorkerSpec` gains
+  `auto_concurrency`, `yield_floor` and `engine_priority`, and a recorded concurrency of
+  `0` in a checkpoint now means `auto`. An older forge reads that `0` as 1, so give it
+  `--concurrency` if you go back to one to `resume` a run started with `auto`.
+
+### Fixed
+
+- **A worker URL ending in `/v1` failed every item.** The path was added twice
+  (`/v1/v1/chat/completions`), so each item got a 404 and was dead-lettered. It is how
+  every OpenAI client writes the URL, and how our own `--workers` example did.
+- The ETA in the progress log counted items an earlier run had already finished as still
+  to do, so it was far too long after a `resume`.
+- **A GPU that died mid-run took good work with it.** forge checked health at the start
+  and then trusted the answer, so a dead worker went on being handed items, used up each
+  one's retries, and dead-lettered them for as long as the run lasted. Now a request that
+  fails in a way a dying engine would is followed by a health check. If the engine is
+  gone, the worker leaves the pool at once and its items go to the others. It is probed
+  every `--probe-secs` and rejoins when it answers. In our reproduction (two simulated
+  engines, 8,000 items, one killed after 5 s) 46 items used to be lost, and none are now.
+  - An item that really does take engines down is still quarantined, after
+    `--max-attempts` leases, and says so in its error.
+  - A host that vanishes without closing its connections is noticed in about 30 s
+    through TCP keepalive, where a request used to wait out its 10-minute timeout.
+  - Losing the **whole** fleet stops the run with exit `1`, as documented, and every
+    unfinished item still pending for `forge resume`.
+- **`forge-agent run` had the same fault, worse.** With its engine dead it kept pulling
+  and reported every item it was given as failed. It now stops pulling and leaves those
+  items to their leases.
+- **Concurrent `serve-batch` batches overran the engine.** Each batch brought its own
+  in-flight limiter, so three batches could put three times `--concurrency` on one GPU.
+  They now share one per worker, along with its cooldown and readiness.
+- **A served batch no longer fails because the fleet was down for a minute.** Once a
+  batch has made progress it waits for a worker to return. A fleet that never answered
+  still fails the batch, so a wrong URL is reported.
+- **A worker that had backed off still hoarded leases.** Dispatch filled each worker to
+  its declared cap even after the limiter had cut it to a fraction of that, so items sat
+  behind a struggling GPU while others were idle. It now follows the limiter.
+- **Load-aware dispatch ran on the queue depths read at start-up.** They are refreshed
+  every `--probe-secs`.
+- **Load-aware dispatch never saw an SGLang queue.** forge looked for it in
+  `/get_server_info`, which does not have it. It is now read from `/v1/loads` (SGLang
+  0.5.8 or later). An SGLang fleet was given work in turn until now.
+- **Only the first engine of a data-parallel vLLM server was counted.** vLLM reports one
+  queue per engine, and forge read the first. They are now added up.
+- A connection lost halfway through a response is retried, not reported as a bad answer.
+- **Polling a batch right after creating it could fail it** with `database is locked`: the
+  first poll and the batch opened the new checkpoint together, and SQLite does not wait
+  in that one case. `forge status` beside a starting `forge run` could hit it too.
+- `serve-batch` could answer `completed` with counts from a moment earlier, an item or
+  two short.
+- **A connection could be accepted and then never answered** by `forge-agent serve` and
+  `serve-batch`. When several arrived at once on a busy or small machine, one could be
+  queued behind another client's open connection, and wait there until that client hung
+  up or its own request timed out (2 minutes for `forge-agent run`).
+
+### Added
+
+- **`forge fleet`: see the fleet before spending on it.** It reports which endpoints
+  answer, the engine and models each says it has, its queue depth, and how many requests
+  a run would start with. It sends no inference, takes the same `--workers` as `run`, and
+  exits `1` if any endpoint could not be used. It also warns about a wrong engine hint,
+  an endpoint listed twice, and workers that share no model.
+- **A finish time.** `forge status` reports how fast a run is going and how much longer it
+  needs (`items_per_sec`, `eta_secs`; also in `--prometheus`), for `forge-agent serve`
+  too. A served batch has `expires_at`, from its `completion_window`, and a `projection`
+  that says when it should finish and whether that is too late. `/metrics` counts the late
+  ones in `forge_batches_late`. All of it is reported only: nothing expires.
+- **`--concurrency auto`: no more looking up each engine's limit.** forge starts small,
+  grows while the engine queues nothing, and settles where a queue forms. It reads vLLM,
+  SGLang and llama.cpp. `resume` remembers it, and `forge fleet` takes it.
+- **`--yield`: run a batch on GPUs that are also serving people.** While an engine has
+  requests that are not forge's, forge keeps one there (`--yield-floor` for more), and
+  grows back when they are gone. How fast it reacts is `--probe-secs`. Give it again on
+  `resume`, which warns if the run had it.
+- **`--engine-priority N`** marks forge's requests so that a vLLM engine started with
+  `--scheduling-policy priority` runs everyone else's first.
+  - All three are off unless you ask. **They have only been run against a simulated
+    engine, never a real GPU**, so try them on one worker first. What they can and cannot
+    see is in `docs/CONFIG.md`.
+- **`forge cost --by model|worker`**: a line for each model or worker, with its share of
+  the tokens and its online price. In `--json` too.
+- **`--probe-secs`** (default 5) on `run`, `resume` and `serve-batch`.
+- **Binaries to download.** Each release now carries static Linux (x86_64) builds of
+  `forge` and `forge-agent`, with checksums. `forge-agent` is also in the container image
+  (`--entrypoint /forge-agent`).
+- `docs/CONFIG.md` documents `forge requeue` and `forge subset`.
+- **`forge rebuild`: reconstruct a lost checkpoint from the results that survived.**
+  The checkpoint is the only record of which items finished, and until now losing it
+  meant re-running the whole input. That is worse than slow. The result store's
+  emitted-id set short-circuits a `put` for an id it already holds, so every re-run
+  item burned real GPU minutes and then had its result **discarded at the door**: the
+  run reported success, the results file was unchanged, and the entire bill was paid
+  twice, silently. `forge rebuild --input <in> --out <results> --checkpoint <new.db>`
+  hydrates a fresh checkpoint from the input and then marks terminal every id the
+  store already holds — surviving successes `done`, surviving dead-letters `dead` —
+  so the `forge resume` that follows runs only what nobody has a result for. It
+  contacts no worker, issues no inference, and opens the store read-only.
+  - Memory is one page of ids whatever the run's size (`--batch`, default 10000):
+    results stream out of the store a page at a time and each page settles in one
+    transaction.
+  - The checkpoint is **published only once every page has settled** — built in a
+    `<checkpoint>.rebuilding` scratch file, snapshotted with `VACUUM INTO` to a
+    temporary file beside it (never the target: SQLite documents that an interrupted
+    `VACUUM INTO` can leave an incomplete output), synced, and only then hard-linked
+    into place. That link is the commit point: atomic, refusing an existing
+    destination, and the last step that can fail — the reject sidecar moves before it,
+    not after. There is no rename fallback (it could replace another writer's file):
+    without hard links nothing is published, and the kept snapshot is the operator's
+    to move into place. A rebuild that fails or is interrupted
+    therefore leaves *no* checkpoint at the target path, rather than a partly settled
+    one — which would be worse than none, holding every hydrated row but only some of
+    the terminal ones, so that a later rebuild refuses it (it has items) while a
+    `resume` of it would re-run items whose results are sitting in the store. Claiming
+    that scratch file exclusively is also what keeps two concurrent rebuilds from
+    mixing their rows into one checkpoint. After a SIGKILL, delete the `.rebuilding*` files the
+    refusal names and rebuild again: a rebuild deletes only files it created, so it
+    names leftovers rather than clearing them.
+  - Results that match **nothing** in `--input` are refused (exit 3) after settling
+    but before publishing, like results that hold nothing at all: the checkpoint would
+    leave every row pending, and its `resume` would re-bill the whole input. An
+    `--input` or results path that is one of the rebuild's own working files is
+    refused before anything is touched, since publishing renames and the cleanup
+    deletes them.
+  - Also refused before anything is written: a `-wal` or `-shm` the lost checkpoint
+    left at the target (SQLite would attach it to the rebuilt file and replay the old
+    run into it; named, never deleted), and `--out` naming the input file, compared
+    by file identity so a hard link counts. A `file://` input is checked like a path.
+  - The reject file always describes the checkpoint it is published with: a retry
+    that rejects nothing removes an earlier attempt's ledger instead of publishing
+    beside it.
+  - An object-store `--out` holding no run, or several, is now a usage error (exit 3)
+    in `rebuild`, `cost` and `verify` alike; listing and permission failures stay
+    runtime errors.
+  - Local results read `<out>` as the successes and `<out>.dead.jsonl` as the
+    dead-letters. Object-store results **list** the `done/` and `dead/` prefixes — no
+    GETs, no result bodies read — because the O(emitted) `_manifest/` prefix drops the
+    same marker for a success and a dead-letter and so cannot tell the two apart,
+    which is exactly the distinction a rebuild needs.
+  - The object-store sink no longer trusts a missing marker or an empty object. An id
+    with no marker gets one HEAD on the *other* leg before its first write (the
+    conditional create already guards its own), so a dead letter whose marker write
+    failed is not joined by a success under `done/` — the marker is repaired instead.
+    That HEAD erroring fails the write rather than being taken as absence, so a
+    results role now needs read access to object metadata (on S3, `s3:GetObject`),
+    which `cost`, `verify` and `export` needed already. A known id whose HEAD errors
+    is still acknowledged, on the marker's word; and a zero-byte result object is replaced rather than
+    taken as already written — only in the version that was seen (a conditional
+    update, so a real result restored in between is kept), and on a store that cannot
+    update conditionally the write fails naming the object instead of overwriting. `rebuild` counts a zero-byte object as unreadable, from
+    the size the listing already carries.
+  - Recovered rows keep the original attempt count and dead-letter reason where the
+    store records them (the JSONL legs do, since the lines are already being read). An
+    object-store listing cannot, so those rows keep their own `attempts` rather than
+    reporting that the work cost zero, and a reasonless dead row gets a stated
+    placeholder instead of a `NULL` that the failure breakdown would read as the empty
+    string.
+  - A row that is already terminal is never rewritten, so a `done` row cannot be
+    turned into a `dead_letter` one by a second pass. An id the store holds but the
+    input does not is counted as `not_in_input` and **no row is invented** for it — an
+    invented row has no request body to re-run, and the usual cause is the wrong
+    `--input` or two jobs sharing one result prefix, which the report names.
+  - Unreadable store records — a torn line from a SIGKILL, a stray object under the
+    prefix — are skipped, counted, and their items left pending to re-run. Losing
+    millions of good records to one bad line would be the wrong trade.
+  - Refused, before anything is written, when the checkpoint already holds items
+    (use `resume`, or move the stale file aside) and — with an object-store `--out` —
+    when the new checkpoint's file stem does not match the existing job prefix. The
+    object-store job id is derived from that stem, so rebuilding into `rebuilt.db`
+    would send the resume's results to `results/rebuilt/` and split the job across two
+    prefixes, after which `cost`, `verify` and `rebuild` all refuse the output as
+    ambiguous. The refusal names the file to use.
+  - Exit codes follow the `verify` contract: `2` when work remains (the expected
+    outcome, and the one that tells a pipeline to `resume`), `4` when everything is
+    terminal with some dead-lettered, `0` when the lost run had in fact finished.
+  - Library: `Queue`-side `SqliteQueue::settle(done, dead)` — the one path to a
+    terminal state that is **not** lease-fenced, because an operator replaying a
+    previous run's results has no lease to fence against; the status predicate is the
+    fence instead. Plus `forge_core::{TerminalReader, TerminalRecord, TerminalBatch}`
+    and the two readers, `forge_store::JsonlTerminalReader` and
+    `ObjStore::terminal_reader`.
+
 ## [0.3.0] — 2026-10-28
 
 forge's two servers become safe to bind beyond loopback, and the OpenAI front door
@@ -585,7 +788,8 @@ interruptions, and prove completeness — as a single static binary.
   OpenAI SDK code runs its batch flow against your own endpoints, with real
   per-item progress and mid-run partial results.
 
-[Unreleased]: https://github.com/lucheeseng827/forge/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/lucheeseng827/forge/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/lucheeseng827/forge/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/lucheeseng827/forge/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/lucheeseng827/forge/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/lucheeseng827/forge/compare/v0.1.2...v0.2.0

@@ -6,6 +6,7 @@ fan-out -> checkpoint -> resume loop work with **no GPU**. It answers the three
 endpoints forge drives, plus the health probe:
 
   GET  /health                 -> 200 (the readiness gate forge waits on)
+  GET  /v1/models, /metrics    -> what `forge fleet` reads: the models in prompts.jsonl
   POST /v1/chat/completions    -> a canned assistant message + a `usage` object
   POST /v1/completions         -> a canned text completion + `usage`
   POST /v1/embeddings          -> a tiny deterministic embedding + `usage`
@@ -48,6 +49,24 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.rstrip("/") in ("/health", "/health_generate"):
             self._send(200, {"status": "ok"})
+        elif self.path == "/v1/models":
+            self._send(
+                200,
+                {
+                    "object": "list",
+                    "data": [
+                        {"id": m, "object": "model", "owned_by": "vllm"}
+                        for m in ("Qwen/Qwen2.5-7B-Instruct", "BAAI/bge-m3")
+                    ],
+                },
+            )
+        elif self.path == "/metrics":
+            body = b"vllm:num_requests_waiting 0\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         else:
             self._send(404, {"error": "not found"})
 

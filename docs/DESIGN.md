@@ -166,6 +166,31 @@ Two flows sit on top of the same loop:
   the file contract has no mid-run partial fetch. The *store* is written
   incrementally throughout, which a self-hosted operator can read directly.
 
+And one flow that sits *beside* it, writing queue state without running the loop
+at all:
+
+- **Rebuild** (`forge rebuild`): the recovery path for a checkpoint that is
+  simply gone, which is the one artifact the others cannot reconstruct. It
+  hydrates a fresh queue from the input, then marks terminal every id the result
+  store already holds — surviving successes `Done`, surviving dead-letters
+  `DeadLetter` — and stops. No worker is contacted and no item is dispatched; the
+  `resume` that follows then runs only what nobody has a result for. Without it
+  the recovery is to re-run the whole input, which is worse than slow: the
+  emitted-id set that makes resume idempotent would **drop every re-run result at
+  the door**, so the compute is spent twice and the output never changes.
+  - It needs the one distinction the emitted-id set does not carry. That set (and
+    the object backend's `_manifest/` prefix) merges successes and dead-letters,
+    because every other reader only asks "has this id finished?". A rebuild has
+    to settle the two into *different* states, so it reads the results and the
+    dead-letters as separate legs — `<out>` vs `<out>.dead.jsonl`, or the `done/`
+    vs `dead/` prefixes — a page at a time, so peak memory is the page and not
+    the run.
+  - It is the only path to a terminal state that is **not lease-fenced**. Every
+    other one is a worker reporting on work it was handed; this one is an operator
+    replaying results from a run that no longer exists, so there is no lease to
+    fence against and the item's status is the fence instead. Consequently it
+    only moves `Pending`/`Leased` rows and never rewrites a terminal one.
+
 ## 5. The item state machine — delivery semantics
 
 ```text
@@ -191,7 +216,8 @@ Two flows sit on top of the same loop:
 | `Pending → Leased` | The coordinator's single-writer lease txn sets `leased_until = now+T`, `attempts += 1`. | Bounded outstanding work = Σ `concurrency_limit`. |
 | `Leased → Done` | **Only after** the idempotent result write succeeds, then ack — fenced by lease generation, so a stale worker can never close a re-leased item. | Exactly-once *effect*: a crash between inference and ack leaves the item `Leased`; the lease expires, it re-runs, and the second write is a no-op. |
 | `Leased → Pending` | Reaper finds `leased_until < now` (worker died, spot-killed, coordinator restarted). | Loss bounded to the in-flight width — at most the items leased to the dead worker, and zero already-stored results. |
-| `Leased → DeadLetter` | `attempts ≥ max_attempts` after full-jitter backoff on 429/5xx/timeout. | A poison item quarantines to the dead-letter file; one bad prompt can never wedge the job. |
+| `Leased → Pending` (released) | The worker died under the item: a transport failure or 5xx, and its health check does not answer well. Fenced by lease generation; `attempts` is kept. | A dead worker costs its in-flight items one more lease each and quarantines none of them. |
+| `Leased → DeadLetter` | Retries exhausted on a worker that is **alive** (full-jitter backoff on 429/5xx/timeout), a terminal 4xx, or `max_attempts` leases each lost to a worker that died. | A poison item quarantines to the dead-letter file; one bad prompt can never wedge the job. |
 
 Honest caveat, stated rather than hidden: non-deterministic sampling
 (`temperature > 0`, no seed) means a re-executed item may produce a *different*
@@ -215,6 +241,7 @@ Five mechanisms compose, each answering a different question:
 |---|---|---|
 | Per-worker semaphore | "How many requests may be in flight *here*?" | Hard cap = the engine's own declared limit (`--max-num-seqs` etc.). |
 | AIMD (always on) | "What is this endpoint's *real* ceiling right now?" | +1 permit per 8 clean 2xx toward the cap; halve on 429/5xx/connection error, the cut paid lazily as permits return. |
+| Pacing (`--concurrency auto`, `--yield`) | "How many does this engine run at once, and who else is using it?" | Moves the ceiling AIMD works under, from the engine's own running and waiting counts at each probe. `forge-worker/src/pace.rs`: a pure function of the readings, with no clock. |
 | Header cooldown (always on) | "What did the endpoint *tell* us to do?" | `Retry-After` / exhausted `x-ratelimit-*` budgets arm a shared per-worker cooldown, waited out at `submit()` entry so the whole fleet backs off in lockstep. Clamped to 120 s. |
 | `governor` (opt-in feature) | "What rate ceiling did the *operator* promise?" | Global GCRA req/s cap per worker — concurrency and rate are different axes. |
 | Load-aware dispatch + `--prefix-bucket` | "Which ready worker, and in what order?" | Bias toward the least-loaded engine (read from its own queue-depth metric, degrading to round-robin); optionally reorder input by `(model, system-prompt)` so the engine's automatic prefix cache stays hot and the hits come back as `cached_tokens`. |

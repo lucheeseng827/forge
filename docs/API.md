@@ -44,9 +44,20 @@ combination has been run".
   network-protected (see [OPERATIONS §security](./OPERATIONS.md#security-posture)).
   The key is never a flag and never logged (marked sensitive in the HTTP client).
 - **Health probe:** `GET {base_url}/health`; any 2xx = ready. Best-effort load metric
-  read alongside it (vLLM `GET /metrics`, SGLang `GET /get_server_info`, llama.cpp
-  `GET /slots`, 2 s timeout). Hosted hints skip the probe entirely — real responses
-  (429s, errors) drive AIMD and cooldown instead.
+  read alongside it (vLLM `GET /metrics`, SGLang `GET /v1/loads`, llama.cpp
+  `GET /slots`, 2 s timeout). Repeated every `--probe-secs` while a run works, so a
+  worker that recovers is used again. Hosted hints skip the probe — real responses
+  (429s, errors) drive AIMD and cooldown instead — until a request finds the endpoint
+  unreachable; then any HTTP answer from its base URL brings it back.
+  With `--concurrency auto` or `--yield` a probe reads the queue three times, 100 ms
+  apart.
+- **`--engine-priority N`** adds `"priority": N` to the body of each request to a vLLM
+  engine that does not already have one. It is the only field forge ever adds.
+- **A dead worker is not a bad item.** When a connection is refused, reset or cut off
+  mid-response, forge asks `/health` before deciding whose fault it was. Healthy: the
+  request is retried there. Not healthy: the worker leaves the pool and the item goes
+  back to the queue for another one. The same question is asked before a run of 5xx is
+  held against an item, since an API front end can outlive the engine behind it.
 - **Response handling:** 2xx → body decoded as JSON, `usage` captured into token
   accounting per the *item's* endpoint shape — OpenAI-style (incl. the nested
   `prompt_tokens_details.cached_tokens` and
@@ -174,7 +185,7 @@ Served by the `forge-batch` crate (`tiny_http`); every route except `/v1/health`
 | method | path | body / params | returns |
 |---|---|---|---|
 | `GET` | `/v1/health` | — (no auth) | `{status:"ok", service, build:{version, git_sha, target}, uptime_secs}`. No batch count: that lives behind the key on `/metrics`. |
-| `GET` | `/metrics` | bearer | Prometheus text exposition (`text/plain; version=0.0.4`): `forge_batches{status}` / `forge_batch_items{state}` / `forge_files` gauges, plus monotonic `*_total` counters (batches created/completed/cancelled/failed, files uploaded, HTTP requests/errors) so `rate()` works. Behind the key, unlike `/v1/health`: it carries per-status batch and item counts, not just liveness. |
+| `GET` | `/metrics` | bearer | Prometheus text exposition (`text/plain; version=0.0.4`): `forge_batches{status}` / `forge_batches_late` / `forge_batch_items{state}` / `forge_files` gauges, plus monotonic `*_total` counters (batches created/completed/cancelled/failed, files uploaded, HTTP requests/errors) so `rate()` works. Behind the key, unlike `/v1/health`: it carries per-status batch and item counts, not just liveness. |
 | `POST` | `/v1/files` | raw JSONL body (`purpose=batch`) | File object `{id:"file-…", object:"file", bytes, created_at, filename, purpose}` |
 | `GET` | `/v1/files` | `?purpose=batch\|batch_output\|batch_error`, `?after=<file id>`, `?limit=<n>` (all optional) | `{object:"list", data:[File…], first_id, last_id, has_more}`, newest first. See *Lists*. |
 | `GET` | `/v1/files/{id}` | — | the File object |
@@ -188,10 +199,24 @@ Served by the `forge-batch` crate (`tiny_http`); every route except `/v1/health`
 
 **Batch object**: `{id:"batch-…", object:"batch", endpoint, input_file_id,
 completion_window, status, output_file_id, error_file_id, created_at, in_progress_at,
-completed_at, cancelled_at, request_counts:{total, completed, failed}}`. `status` is
+completed_at, cancelled_at, expires_at, request_counts:{total, completed, failed},
+projection}`. Times are Unix **seconds**, as OpenAI's are. `status` is
 `in_progress` until the queue drains, then `completed` (`request_counts` comes straight
 from queue counts — never double-tracked). A cancel goes `cancelling` → `cancelled`; a
 run that cannot proceed ends `failed`.
+
+**When it will finish.** `expires_at` is `created_at` plus `completion_window` (`24h`, or
+any whole number of `m`, `h` or `d` above zero; `null` for anything else). It is **reported, not
+enforced**: a batch that passes it goes on running. `projection` is a forge extension,
+present while the batch is `in_progress` and `null` otherwise:
+
+- `requests_per_sec`: how fast it has gone over the last five minutes at most.
+- `finishes_at`: when it ends at that speed.
+- `misses_window`: whether that is after `expires_at`. Also `true` once `expires_at` has
+  passed.
+
+Each is `null` until it can be told, which takes a few seconds and at least one finished
+request. To alert on it, watch the `forge_batches_late` gauge on `/metrics`.
 
 **Lists.** `GET /v1/files` and `GET /v1/batches` page the way the OpenAI SDKs iterate
 them, so `for f in client.files.list()` ends. `?limit=` sets the page size (none: every
@@ -279,8 +304,8 @@ Implement any of them to swap a backend; the loop is generic (zero `dyn` dispatc
 
 | trait | contract | shipped impls |
 |---|---|---|
-| `Queue` | `enqueue` (idempotent), `lease(max, ttl)` (atomic, stamps a generation), `ack`/`dead_letter` (fenced on the generation — a stale worker can't close a re-leased item), `reap`, `counts` — plus the defaulted ingest seek-index pair `record_shard`/`hydrated_through` (default: no-op/`None`, i.e. a re-ingest rescans; `SqliteQueue` implements both, giving `forge_shard` seek-resume) | `forge_queue::SqliteQueue` (WAL SQLite, `open`/`open_in_memory`), `forge_queue::RedbQueue` (feature `redb`, pure Rust) |
-| `Worker` | `spec()`, `is_ready()`, `probe()`, `load()` (cached queue depth or `None`), `submit(&Item) -> ItemResult` — returns `Err` only once its own retry policy is exhausted | `forge_worker::HttpWorker` (`new`, `.with_retry(RetryPolicy)`, `.with_validation(ResponseCheck)`, `.with_rate_limit(rps)` behind feature `governor`) |
+| `Queue` | `enqueue` (idempotent), `lease(max, ttl)` (atomic, stamps a generation), `ack`/`dead_letter`/`release` (fenced on the generation — a stale worker can't close a re-leased item; `release` hands an item back, and defaults to leaving that to lease expiry), `reap`, `counts` — plus the defaulted ingest seek-index pair `record_shard`/`hydrated_through` (default: no-op/`None`, i.e. a re-ingest rescans; `SqliteQueue` implements both, giving `forge_shard` seek-resume) | `forge_queue::SqliteQueue` (WAL SQLite, `open`/`open_in_memory`), `forge_queue::RedbQueue` (feature `redb`, pure Rust) |
+| `Worker` | `spec()`, `is_ready()`, `probe()`, `load()` (cached queue depth or `None`), `window()` (how many items to hold right now; default the declared cap), `submit(&Item) -> ItemResult` — returns `Err` once its own retry policy is exhausted, and `ForgeError::WorkerUnavailable` when the worker failed rather than the item, which sends the item back to the queue | `forge_worker::HttpWorker` (`new`, `.with_retry(RetryPolicy)`, `.with_validation(ResponseCheck)`, `.with_rate_limit(rps)` behind feature `governor`) |
 | `ResultStore` | `put`/`dead_letter` — idempotent, keyed by `custom_id`; a `custom_id` is terminal exactly once across both sinks | `forge_store::JsonlStore`, `forge_store::ObjStore` (feature `object_store`), `forge_store::ParquetStore` (feature `parquet`) |
 
 ### Ingest & verify — `forge_shard`

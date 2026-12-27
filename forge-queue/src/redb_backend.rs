@@ -309,6 +309,52 @@ fn close_blocking(
     Ok(changed)
 }
 
+/// `Leased → Pending`, lease-fenced like [`close_blocking`]. Takes a LOW-range seq as
+/// [`requeue_expired`] does, so a returned item is leased ahead of fresh work.
+fn release_blocking(
+    db: &Database,
+    custom_id: &str,
+    attempt: u32,
+    error: &str,
+) -> Result<bool, ForgeError> {
+    let wtx = db.begin_write().map_err(q)?;
+    let mut released = false;
+    {
+        let mut items = wtx.open_table(ITEMS).map_err(q)?;
+        let mut pending = wtx.open_table(PENDING).map_err(q)?;
+        let mut leased = wtx.open_table(LEASED).map_err(q)?;
+        let mut counts = wtx.open_table(COUNTS).map_err(q)?;
+        let mut meta = wtx.open_table(META).map_err(q)?;
+
+        let existing = items.get(custom_id).map_err(q)?.map(|g| g.value().to_vec());
+        if let Some(bytes) = existing {
+            let mut item = decode(&bytes)?;
+            if item.status == ItemState::Leased && item.attempts == attempt {
+                item.status = ItemState::Pending;
+                item.leased_until = None;
+                item.leased_by = None;
+                item.last_error = Some(error.to_string());
+                items
+                    .insert(custom_id, encode(&item)?.as_slice())
+                    .map_err(q)?;
+                leased.remove(custom_id).map_err(q)?;
+                let rseq = meta
+                    .get(REQUEUE_SEQ_KEY)
+                    .map_err(q)?
+                    .map(|g| g.value())
+                    .unwrap_or(0);
+                pending.insert(rseq, custom_id).map_err(q)?;
+                meta.insert(REQUEUE_SEQ_KEY, rseq + 1).map_err(q)?;
+                adjust(&mut counts, C_LEASED, -1)?;
+                adjust(&mut counts, C_PENDING, 1)?;
+                released = true;
+            }
+        }
+    }
+    wtx.commit().map_err(q)?;
+    Ok(released)
+}
+
 fn counts_blocking(db: &Database) -> Result<QueueCounts, ForgeError> {
     let rtx = db.begin_read().map_err(q)?;
     let counts = rtx.open_table(COUNTS).map_err(q)?;
@@ -386,6 +432,20 @@ impl Queue for RedbQueue {
         })
         .await
         .map_err(join_err)?
+    }
+
+    async fn release(
+        &self,
+        custom_id: &str,
+        attempt: u32,
+        error: &str,
+    ) -> Result<bool, ForgeError> {
+        let db = Arc::clone(&self.db);
+        let custom_id = custom_id.to_string();
+        let error = error.to_string();
+        tokio::task::spawn_blocking(move || release_blocking(&db, &custom_id, attempt, &error))
+            .await
+            .map_err(join_err)?
     }
 
     async fn counts(&self) -> Result<QueueCounts, ForgeError> {
@@ -500,6 +560,32 @@ mod tests {
         // attempts persists across the reap → the re-lease bumps it again.
         let again = q.lease(2, Duration::from_secs(300)).await.unwrap();
         assert!(again.iter().all(|i| i.attempts == 2));
+    }
+
+    #[tokio::test]
+    async fn release_hands_an_item_back_and_is_lease_fenced() {
+        let t = TmpDb::new("release");
+        let q = t.open();
+        q.enqueue(&[item("a"), item("b")]).await.unwrap();
+        let first = q.lease(1, Duration::from_secs(300)).await.unwrap();
+        assert_eq!((first[0].custom_id.as_str(), first[0].attempts), ("a", 1));
+
+        assert!(q.release("a", 1, "request error: refused").await.unwrap());
+        let c = q.counts().await.unwrap();
+        assert_eq!((c.pending, c.leased, c.dead), (2, 0, 0));
+
+        // Ahead of fresh work, on a new generation: `attempts` is what bounds how many
+        // workers one item may take down, so a release must not refund it.
+        let again = q.lease(1, Duration::from_secs(300)).await.unwrap();
+        assert_eq!((again[0].custom_id.as_str(), again[0].attempts), ("a", 2));
+
+        // The first holder is stale now. Its late release must not pull the item out
+        // from under the second.
+        assert!(!q.release("a", 1, "late").await.unwrap());
+        assert_eq!(q.counts().await.unwrap().leased, 1);
+        assert!(q.ack("a", 2).await.unwrap());
+        assert!(!q.release("a", 2, "after done").await.unwrap());
+        assert_eq!(q.counts().await.unwrap().done, 1);
     }
 
     #[tokio::test]

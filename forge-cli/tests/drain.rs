@@ -503,6 +503,18 @@ fn a_long_run_reports_progress_while_it_works() {
                 .enqueue(&(0..60).map(item).collect::<Vec<_>>())
                 .await
                 .unwrap();
+            // An earlier run did a great deal more than is left.
+            let before: Vec<Item> = (1_000..21_000).map(item).collect();
+            queue.enqueue(&before).await.unwrap();
+            let settled: Vec<_> = before
+                .iter()
+                .map(|i| forge_core::TerminalRecord {
+                    custom_id: i.custom_id.clone(),
+                    attempts: Some(1),
+                    last_error: None,
+                })
+                .collect();
+            queue.settle(&settled, &[]).await.unwrap();
             let worker = HttpWorker::new(
                 WorkerSpec::new("w0", server.uri(), EndpointKind::Chat).concurrency(2),
             )
@@ -518,7 +530,7 @@ fn a_long_run_reports_progress_while_it_works() {
                 .unwrap()
         })
     });
-    assert_eq!(totals.items_done, 60);
+    assert_eq!(totals.items_done, 20_060);
 
     let text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
     assert!(
@@ -529,6 +541,18 @@ fn a_long_run_reports_progress_while_it_works() {
     for field in ["done=", "total=", "in_flight=", "items_per_sec="] {
         assert!(text.contains(field), "missing {field} in:\n{text}");
     }
+    // Sixty items are left, whatever an earlier run did: seconds of work, where counting
+    // the finished ones as still to do says several minutes.
+    let etas: Vec<u64> = text
+        .split("eta_secs=")
+        .skip(1)
+        .map(|s| {
+            let digits = s.split(|c: char| !c.is_ascii_digit()).next().unwrap();
+            digits.parse().unwrap()
+        })
+        .collect();
+    assert!(!etas.is_empty(), "no eta in:\n{text}");
+    assert!(etas.iter().all(|&s| s < 60), "{etas:?}");
     let _ = std::fs::remove_dir_all(&d);
 }
 

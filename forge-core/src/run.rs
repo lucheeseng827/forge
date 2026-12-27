@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::future::{join, join_all, select, Either};
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use tokio::sync::Notify;
 
 use crate::error::ForgeError;
 use crate::retry::RetryPolicy;
@@ -64,6 +66,22 @@ fn adaptive_lease(base: Duration, max: Duration, peak_ms: u64) -> Duration {
 enum Dispatched {
     Done(TokenUsage),
     Dead,
+    /// The worker failed, not the item: it went back to the queue for another worker.
+    Returned,
+}
+
+/// Fold one completed dispatch into the run's totals, or stop the run on a fatal error.
+fn tally(
+    outcome: Result<Dispatched, ForgeError>,
+    totals: &mut JobTotals,
+) -> Result<(), ForgeError> {
+    match outcome? {
+        Dispatched::Done(usage) => totals.record_done(&usage),
+        Dispatched::Dead => totals.items_dead += 1,
+        // Not terminal: it is counted when some worker finishes it.
+        Dispatched::Returned => {}
+    }
+    Ok(())
 }
 
 /// Tunables for a run. Defaults are conservative; the CLI overrides from flags.
@@ -85,11 +103,15 @@ pub struct RunConfig {
     /// (so a transient fleet outage is survived, but a misconfigured endpoint
     /// errors out instead of hanging forever).
     pub ready_grace: Duration,
-    /// Advisory retry envelope. The **worker** owns the actual retry loop
+    /// The **worker** owns the retry loop within one lease
     /// ([`Worker::submit`](crate::Worker::submit) returns `Err` only once its own
     /// `RetryPolicy` is exhausted), so set the policy on each worker (e.g.
-    /// `HttpWorker::with_retry`) to change behavior — the dispatch loop does not
-    /// read this field. Kept for callers that thread one policy through both.
+    /// `HttpWorker::with_retry`) to change that.
+    ///
+    /// The dispatch loop reads one thing from it: `max_attempts` also bounds how many
+    /// **leases** an item gets when its worker keeps dying under it. An item handed back
+    /// that many times is dead-lettered, because the likeliest reading by then is that
+    /// the item is what is killing the engines.
     pub retry: RetryPolicy,
     /// Bias dispatch toward the least-loaded ready worker using each engine's own
     /// queue-depth metric ([`Worker::load`](crate::Worker::load)), instead of flat
@@ -106,7 +128,19 @@ pub struct RunConfig {
     ///
     /// `Duration::ZERO` disables it.
     pub progress_every: Duration,
+    /// How often to re-probe every worker while the run is working.
+    ///
+    /// This is what lets the dispatcher notice a worker that died, one that came back,
+    /// and how deep each engine's queue is *now* rather than at startup. Probes run
+    /// beside the dispatch loop, so a slow one never holds it up.
+    ///
+    /// `Duration::ZERO` disables it: workers are then probed only at the start and when
+    /// none is ready.
+    pub probe_every: Duration,
 }
+
+/// How often a run records how much it has finished ([`Queue::record_progress`]).
+pub const PROGRESS_EVERY: Duration = Duration::from_secs(5);
 
 impl Default for RunConfig {
     fn default() -> Self {
@@ -122,6 +156,9 @@ impl Default for RunConfig {
             // rare enough that a 10-hour job adds ~1200 lines rather than drowning the
             // stream. It is wall-clock, not per-item, so a fast job stays quiet.
             progress_every: Duration::from_secs(30),
+            // Short against anything a GPU box does (dying, rebooting, loading a model)
+            // and nothing against its load: one small GET per worker.
+            probe_every: Duration::from_secs(5),
         }
     }
 }
@@ -208,6 +245,20 @@ fn dispatch_assignment(
     assign
 }
 
+/// The next completion in the window, or `None` once a probe round lands first (or the
+/// window is empty). Dropping `StreamExt::next` loses nothing — the futures stay in the
+/// window — so racing it is safe.
+async fn next_or_probed<F: std::future::Future>(
+    window: &mut FuturesUnordered<F>,
+    probed: &Notify,
+) -> Option<F::Output> {
+    let probed = std::pin::pin!(probed.notified());
+    match select(window.next(), probed).await {
+        Either::Left((completion, _)) => completion,
+        Either::Right(_) => None,
+    }
+}
+
 /// Drives a queue, a set of interchangeable workers, and a result store to
 /// completion. Generic over the three traits so the same loop runs over SQLite +
 /// HTTP + JSONL today and other backends later, with zero `dyn` dispatch.
@@ -220,6 +271,8 @@ pub struct BatchRun<Q, W, S> {
     /// Monotonic (conservative: errs toward a longer lease, never a premature
     /// re-queue), bounded by `cfg.lease_max`.
     peak_latency_ms: AtomicU64,
+    /// Items finished since the last [`Queue::record_progress`].
+    finished: AtomicU64,
     /// Cooperative stop signal. See [`BatchRun::with_shutdown`].
     shutdown: Option<Arc<AtomicBool>>,
 }
@@ -239,6 +292,7 @@ where
             store,
             cfg: RunConfig::default(),
             peak_latency_ms: AtomicU64::new(0),
+            finished: AtomicU64::new(0),
             shutdown: None,
         }
     }
@@ -288,17 +342,48 @@ where
         self.workers.iter().any(|w| w.is_ready())
     }
 
-    /// Probe every worker (best-effort) to refresh cached readiness.
+    /// Probe every worker (best-effort) to refresh cached readiness and load. At once,
+    /// not in turn: in a fleet with one unreachable box, probing in turn makes every
+    /// other worker's state as stale as that box's timeout.
     async fn probe_all(&self) {
-        for worker in &self.workers {
-            let _ = worker.probe().await;
+        join_all(self.workers.iter().map(|w| w.probe())).await;
+    }
+
+    /// Re-probe the fleet every `probe_every`, forever, waking the dispatch loop after
+    /// each round so a worker that recovered is given work now rather than whenever the
+    /// next in-flight item happens to finish.
+    async fn probe_forever(&self, probed: &Notify) {
+        if self.cfg.probe_every.is_zero() {
+            return std::future::pending().await;
+        }
+        loop {
+            tokio::time::sleep(self.cfg.probe_every).await;
+            self.probe_all().await;
+            probed.notify_one();
+        }
+    }
+
+    /// Record what this run has finished every [`PROGRESS_EVERY`], forever. Beside the
+    /// dispatch loop, which can wait longer than that for one slow item. A failure costs
+    /// only a reading of the speed, so it never stops the run.
+    async fn record_progress_forever(&self) {
+        self.finished.store(0, Ordering::Relaxed);
+        let mut recorded = self.queue.start_progress().await;
+        loop {
+            if let Err(e) = recorded {
+                tracing::debug!(error = %e, "could not record progress");
+            }
+            tokio::time::sleep(PROGRESS_EVERY).await;
+            let finished = self.finished.swap(0, Ordering::Relaxed);
+            recorded = self.queue.record_progress(finished).await;
         }
     }
 
     /// Submit one item, checkpoint its result, and ack/dead-letter it. The unit of
     /// concurrency — many of these run at once, throttled by each worker's own
     /// in-flight semaphore. Returns `Err` only on a queue/store failure (a fatal,
-    /// stop-the-run condition); a worker failure is handled inline as a dead-letter.
+    /// stop-the-run condition). A failed item is dead-lettered here; an item whose
+    /// *worker* failed goes back to the queue.
     async fn dispatch_one(&self, worker: &W, item: &Item) -> Result<Dispatched, ForgeError> {
         // Time the WHOLE submit (retries + backoff included), not just a successful
         // result's reported latency. `Worker::submit` owns the retry loop and only
@@ -317,21 +402,58 @@ where
                 // Lease-fenced by the item's lease generation. A `false` here means
                 // our lease went stale (expired + re-leased); the store write already
                 // de-duped, so it's a harmless no-op.
-                if !self.queue.ack(&item.custom_id, item.attempts).await? {
+                let acked = self.queue.ack(&item.custom_id, item.attempts).await?;
+                if !acked {
                     tracing::debug!(custom_id = %item.custom_id, "ack skipped — lease was stale");
                 }
+                self.finished.fetch_add(u64::from(acked), Ordering::Relaxed);
                 Ok(Dispatched::Done(result.usage))
             }
+            // The endpoint failed, not the item. Hand it back for another worker —
+            // unless it has already been through its share of dead workers, when the
+            // likelier story is that the item is what kills them. An item that was only
+            // waiting its turn is no suspect, so it always goes back.
+            Err(ForgeError::WorkerUnavailable {
+                reason: why,
+                item_sent,
+            }) if !item_sent || item.attempts < self.cfg.retry.max_attempts.max(1) => {
+                tracing::debug!(
+                    custom_id = %item.custom_id,
+                    worker = %worker.spec().worker_id,
+                    lease = item.attempts,
+                    error = %why,
+                    "worker unavailable; item returned to the queue"
+                );
+                self.queue
+                    .release(&item.custom_id, item.attempts, &why)
+                    .await?;
+                Ok(Dispatched::Returned)
+            }
             Err(err) => {
-                // worker.submit only returns Err once its RetryPolicy is exhausted
-                // → this item is poison; quarantine it. (Its latency already fed the
-                // adaptive lease above, before this match.)
+                // Every other Err means the worker's RetryPolicy is exhausted → this
+                // item is poison; quarantine it. (Its latency already fed the adaptive
+                // lease above, before this match.)
+                let err = match err {
+                    ForgeError::WorkerUnavailable { reason, item_sent } => {
+                        ForgeError::WorkerUnavailable {
+                            reason: format!(
+                                "gave up after {} lease(s), each on a worker that failed: {reason}",
+                                item.attempts
+                            ),
+                            item_sent,
+                        }
+                    }
+                    other => other,
+                };
                 tracing::warn!(custom_id = %item.custom_id, error = %err, "dead-lettering item");
                 let dead = ItemResult::failed(item, worker.spec().worker_id.clone(), &err);
                 self.store.dead_letter(&dead).await?;
-                self.queue
+                let quarantined = self
+                    .queue
                     .dead_letter(&item.custom_id, item.attempts, &err.to_string())
                     .await?;
+                self.finished
+                    .fetch_add(u64::from(quarantined), Ordering::Relaxed);
                 Ok(Dispatched::Dead)
             }
         }
@@ -351,6 +473,10 @@ where
     /// to the store **before** its item is acked. A crash in between leaves the
     /// item `Leased`; its lease expires; the reaper re-queues it; the re-run's
     /// idempotent store write is a harmless no-op.
+    ///
+    /// Workers are re-probed every [`RunConfig::probe_every`] while this runs, so the
+    /// fleet it schedules onto is the one that exists now. An item whose worker dies
+    /// goes back to the queue instead of being charged with the failure.
     pub async fn run(&self) -> Result<JobTotals, ForgeError> {
         if self.workers.is_empty() {
             return Err(ForgeError::Config("no workers configured".into()));
@@ -358,6 +484,23 @@ where
         // Refresh readiness once before we start handing out leases.
         self.probe_all().await;
 
+        // Beside the loop rather than inside it: the in-flight futures only make
+        // progress while the loop awaits them, so a probe awaited there would freeze
+        // every item in the window for as long as a dead box takes to time out.
+        let probed = Notify::new();
+        let beside = std::pin::pin!(join(
+            self.probe_forever(&probed),
+            self.record_progress_forever()
+        ));
+        let dispatch = std::pin::pin!(self.dispatch_all(&probed));
+        match select(dispatch, beside).await {
+            Either::Left((totals, _)) => totals,
+            Either::Right(_) => unreachable!("neither ever returns"),
+        }
+    }
+
+    /// The dispatch loop behind [`run`](Self::run). `probed` fires after each re-probe.
+    async fn dispatch_all(&self, probed: &Notify) -> Result<JobTotals, ForgeError> {
         let mut totals = JobTotals::default();
         let mut rr: usize = 0;
         // When the fleet first went unready; we give up once `ready_grace` of
@@ -381,7 +524,7 @@ where
         // whole run rather than the last few seconds' jitter.
         let started = Instant::now();
         let mut last_progress = Instant::now();
-        let total_at_start = self.queue.counts().await?.total();
+        let at_start = self.queue.counts().await?;
 
         loop {
             // A cooperative stop means: lease nothing more, finish what is in flight.
@@ -391,10 +534,7 @@ where
             if self.stopping() {
                 if let Some((widx, outcome)) = in_flight.next().await {
                     wf[widx] -= 1;
-                    match outcome? {
-                        Dispatched::Done(usage) => totals.record_done(&usage),
-                        Dispatched::Dead => totals.items_dead += 1,
-                    }
+                    tally(outcome, &mut totals)?;
                     continue;
                 }
                 // Window empty: every dispatched item reached a terminal state and was
@@ -425,12 +565,13 @@ where
                 self.probe_all().await;
                 if !self.any_ready() {
                     // Let anything already in flight land first (its worker accepted
-                    // it before going unready; readiness only gates NEW leases).
-                    if let Some((widx, outcome)) = in_flight.next().await {
-                        wf[widx] -= 1;
-                        match outcome? {
-                            Dispatched::Done(usage) => totals.record_done(&usage),
-                            Dispatched::Dead => totals.items_dead += 1,
+                    // it before going unready; readiness only gates NEW leases) — or
+                    // stop waiting as soon as a probe has looked at the fleet again.
+                    if !in_flight.is_empty() {
+                        if let Some((widx, outcome)) = next_or_probed(&mut in_flight, probed).await
+                        {
+                            wf[widx] -= 1;
+                            tally(outcome, &mut totals)?;
                         }
                         continue;
                     }
@@ -439,10 +580,13 @@ where
                     }
                     let waited = idle_since.get_or_insert_with(Instant::now).elapsed();
                     if waited >= self.cfg.ready_grace {
-                        return Err(ForgeError::Worker(format!(
-                            "no worker became ready within {:?}; check --workers / engine health",
-                            self.cfg.ready_grace
-                        )));
+                        return Err(ForgeError::WorkerUnavailable {
+                            reason: format!(
+                                "no worker became ready within {:?}; check --workers / engine health",
+                                self.cfg.ready_grace
+                            ),
+                            item_sent: false,
+                        });
                     }
                     tracing::warn!("no ready worker; waiting for the fleet");
                     tokio::time::sleep(self.cfg.poll_interval).await;
@@ -452,7 +596,10 @@ where
             idle_since = None; // a worker is ready
 
             // The ready fleet (by global index) and each member's FREE slots right
-            // now — declared capacity minus what it already has in flight.
+            // now — its current window minus what it already has in flight. The window
+            // and not the declared cap: a worker that has backed off to one request at a
+            // time would otherwise still be leased a full cap's worth, and those items
+            // would sit behind its limiter, lease clocks running, while its peers idle.
             let ready: Vec<usize> = self
                 .workers
                 .iter()
@@ -462,13 +609,7 @@ where
                 .collect();
             let free: Vec<usize> = ready
                 .iter()
-                .map(|&g| {
-                    self.workers[g]
-                        .spec()
-                        .concurrency_limit
-                        .max(1)
-                        .saturating_sub(wf[g])
-                })
+                .map(|&g| self.workers[g].window().max(1).saturating_sub(wf[g]))
                 .collect();
 
             // Top the window up. Lease only what has a free slot to start on RIGHT
@@ -533,12 +674,14 @@ where
                 // ETA only when there is something to divide by: a rate of zero would
                 // otherwise print `inf`, which reads as a bug rather than as "no idea
                 // yet".
-                let eta_secs = (rate > 0.0 && total_at_start > done)
-                    .then(|| ((total_at_start - done) as f64 / rate) as u64);
+                // What was left when this run started: a resume finds much of the job
+                // done already, and is not going to do it again.
+                let left = (at_start.pending + at_start.leased).saturating_sub(done);
+                let eta_secs = (rate > 0.0 && left > 0).then_some((left as f64 / rate) as u64);
                 tracing::info!(
                     done = totals.items_done,
                     dead = totals.items_dead,
-                    total = total_at_start,
+                    total = at_start.total(),
                     in_flight = in_flight.len(),
                     items_per_sec = format_args!("{rate:.1}"),
                     eta_secs,
@@ -548,13 +691,11 @@ where
             }
 
             // Consume exactly ONE completion, then loop to top the freed slot back up
-            // — this is what makes the window slide instead of draining in waves.
-            if let Some((widx, outcome)) = in_flight.next().await {
+            // — this is what makes the window slide instead of draining in waves. A
+            // probe round ends the wait too: it may have found a worker to give work to.
+            if let Some((widx, outcome)) = next_or_probed(&mut in_flight, probed).await {
                 wf[widx] -= 1;
-                match outcome? {
-                    Dispatched::Done(usage) => totals.record_done(&usage),
-                    Dispatched::Dead => totals.items_dead += 1,
-                }
+                tally(outcome, &mut totals)?;
             }
         }
 
@@ -570,7 +711,10 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
+    use crate::{EndpointKind, QueueCounts, WorkerSpec};
 
     #[test]
     fn adaptive_lease_grows_with_latency_and_caps() {
@@ -594,6 +738,81 @@ mod tests {
         let max = Duration::from_secs(100);
         assert_eq!(adaptive_lease(base, max, 0), base);
         assert_eq!(adaptive_lease(base, max, 10_000_000), base);
+    }
+
+    /// A queue, worker and store in one. Every transition answers `lease_is_current`, and
+    /// the worker fails the item called `poison`.
+    struct Fake {
+        spec: WorkerSpec,
+        lease_is_current: bool,
+    }
+
+    impl Queue for Fake {
+        async fn enqueue(&self, _: &[Item]) -> Result<u64, ForgeError> {
+            Ok(0)
+        }
+        async fn lease(&self, _: usize, _: Duration) -> Result<Vec<Item>, ForgeError> {
+            Ok(Vec::new())
+        }
+        async fn ack(&self, _: &str, _: u32) -> Result<bool, ForgeError> {
+            Ok(self.lease_is_current)
+        }
+        async fn reap(&self) -> Result<u64, ForgeError> {
+            Ok(0)
+        }
+        async fn dead_letter(&self, _: &str, _: u32, _: &str) -> Result<bool, ForgeError> {
+            Ok(self.lease_is_current)
+        }
+        async fn counts(&self) -> Result<QueueCounts, ForgeError> {
+            Ok(QueueCounts::default())
+        }
+    }
+
+    impl Worker for Fake {
+        fn spec(&self) -> &WorkerSpec {
+            &self.spec
+        }
+        fn is_ready(&self) -> bool {
+            true
+        }
+        async fn submit(&self, item: &Item) -> Result<ItemResult, ForgeError> {
+            let failed = ItemResult::failed(item, "w", &ForgeError::Config("no".into()));
+            match item.custom_id.as_str() {
+                "poison" => Err(ForgeError::Config("no".into())),
+                _ => Ok(failed),
+            }
+        }
+    }
+
+    impl ResultStore for Fake {
+        async fn put(&self, _: &ItemResult) -> Result<(), ForgeError> {
+            Ok(())
+        }
+        async fn dead_letter(&self, _: &ItemResult) -> Result<(), ForgeError> {
+            Ok(())
+        }
+        async fn emitted_ids(&self) -> Result<HashSet<String>, ForgeError> {
+            Ok(HashSet::new())
+        }
+    }
+
+    /// An item whose lease ran out is finished by whoever holds it now. Counting it here
+    /// too would make the run look faster than it is.
+    #[tokio::test]
+    async fn an_item_finished_on_a_stale_lease_is_not_counted_as_progress() {
+        for (lease_is_current, counted) in [(true, 2), (false, 0)] {
+            let fake = || Fake {
+                spec: WorkerSpec::new("w", "http://unused", EndpointKind::Chat),
+                lease_is_current,
+            };
+            let run = BatchRun::new(fake(), vec![fake()], fake());
+            for id in ["good", "poison"] {
+                let item = serde_json::json!({"custom_id": id, "body": {}});
+                let item: Item = serde_json::from_value(item).unwrap();
+                run.dispatch_one(&run.workers[0], &item).await.unwrap();
+            }
+            assert_eq!(run.finished.load(Ordering::Relaxed), counted);
+        }
     }
 
     // ── B3 load-aware dispatch ──

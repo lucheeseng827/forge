@@ -19,7 +19,7 @@
 #[cfg(feature = "sqlite")]
 mod sqlite;
 #[cfg(feature = "sqlite")]
-pub use sqlite::{snapshot_db, SqliteQueue};
+pub use sqlite::{peek_counts, snapshot_db, SettleReport, SqliteQueue, SETTLED_NO_REASON};
 
 #[cfg(feature = "redb")]
 mod redb_backend;
