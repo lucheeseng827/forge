@@ -21,11 +21,11 @@ exclude = ["vendor/tiny_http"]
 # `cargo check --workspace`.
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/lucheeseng827/forge"
-rust-version = "1.80"
+rust-version = "1.89"
 
 [workspace.dependencies]
 # intra-workspace
@@ -56,7 +56,7 @@ tracing = "0.1"
 # should not have to regex-parse a human format. Pulls only `tracing-serde` (pure Rust,
 # tiny) on top of serde/serde_json, which are already here.
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 redb = "2"
 rand = "0.8"
 # GCRA rate limiter — OPTIONAL, pulled in only by forge-worker's off-by-default
@@ -78,9 +78,9 @@ tokio-util = { version = "0.7", default-features = false, features = ["io"] }
 bytes = "1"
 # Columnar Parquet output — OPTIONAL, behind forge-store's off-by-default `parquet`
 # feature. Pure-Rust: default-features=false + snap (Snappy) avoids the zstd/brotli C
-# codecs, so even a feature-on build stays musl-static. Pinned to 54.x (59 needs rustc
-# 1.85; the workspace MSRV is 1.80). arrow-array/arrow-schema MUST match parquet's
-# arrow-rs major.
+# codecs, so even a feature-on build stays musl-static. Kept at 54.x until
+# somebody needs a newer one. arrow-array/arrow-schema MUST match parquet's arrow-rs
+# major.
 parquet = { version = "54", default-features = false, features = ["arrow", "snap"] }
 arrow-array = "54"
 arrow-schema = "54"

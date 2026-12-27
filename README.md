@@ -17,7 +17,7 @@ work distributor** — explicitly **NOT** a workflow/DAG scheduler.
 [![Image size](https://img.shields.io/docker/image-size/mancube/forge?sort=semver&label=image)](https://hub.docker.com/r/mancube/forge)
 [![Platforms](https://img.shields.io/badge/platform-linux%2Famd64%20%7C%20arm64-informational)](https://hub.docker.com/r/mancube/forge)
 
-**Status: released.** The current release is **0.4.0**. Each tagged release publishes:
+**Status: released.** The current release is **0.4.1**. Each tagged release publishes:
 - static Linux binaries (x86_64) of `forge` and `forge-agent`, attached to the
   [release](https://github.com/lucheeseng827/forge/releases) with their checksums;
 - the multi-arch image `mancube/forge` (`linux/amd64`, `linux/arm64`), tagged `vX.Y.Z` and

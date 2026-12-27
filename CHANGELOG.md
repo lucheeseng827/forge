@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.4.1] — 2026-12-27
+
+### Security
+
+- **Dependencies with known vulnerabilities are updated.** They are in the TLS client that
+  reaches your engines (`rustls`, `rustls-webpki`, `webpki-roots`), in URL and JSON parsing
+  (`url`, `serde_json`), and in the bundled SQLite behind checkpoints, now 3.54.1. We know
+  of no attack on forge that uses them. Checkpoints from 0.4.0 open unchanged.
+
+### Changed
+
+- **Building from source needs Rust 1.89**, which the SQLite update requires. The binary and
+  the image are not affected.
+
 ## [0.4.0] — 2026-12-27
 
 forge now looks after the fleet it is given. A GPU that dies mid-run no longer takes good
@@ -788,7 +802,8 @@ interruptions, and prove completeness — as a single static binary.
   OpenAI SDK code runs its batch flow against your own endpoints, with real
   per-item progress and mid-run partial results.
 
-[Unreleased]: https://github.com/lucheeseng827/forge/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/lucheeseng827/forge/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/lucheeseng827/forge/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/lucheeseng827/forge/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/lucheeseng827/forge/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/lucheeseng827/forge/compare/v0.2.0...v0.2.1

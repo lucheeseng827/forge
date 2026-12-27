@@ -8,7 +8,7 @@ image:
   # v0.3.0 or later reads the API key from FORGE_API_KEY. An older tag, or one the
   # chart cannot read as a version, also gets it as `--api-key`: see
   # serveBatch.apiKeyArg.
-  tag: "v0.4.0"
+  tag: "v0.4.1"
   pullPolicy: IfNotPresent
 
 # ── serve-batch: the long-running OpenAI Batch REST front door ────────────────

@@ -550,7 +550,7 @@ where
 
             // Re-queue anything a dead worker left leased, on a poll-interval cadence
             // (and always on the first pass / when the window has fully drained).
-            if last_reap.map_or(true, |t| t.elapsed() >= self.cfg.poll_interval)
+            if last_reap.is_none_or(|t| t.elapsed() >= self.cfg.poll_interval)
                 || in_flight.is_empty()
             {
                 let reaped = self.queue.reap().await?;

@@ -1266,7 +1266,7 @@ fn list_files<F: WorkerFleet>(req: tiny_http::Request, state: &Arc<ServerState<F
         let mut files: Vec<&FileRecord> = reg
             .files
             .values()
-            .filter(|f| purpose.as_deref().map_or(true, |p| f.purpose == p))
+            .filter(|f| purpose.as_deref().is_none_or(|p| f.purpose == p))
             .collect();
         files.sort_by_key(|f| newest_first(f.created_at, &f.id));
         files.into_iter().map(FileRecord::to_object).collect()

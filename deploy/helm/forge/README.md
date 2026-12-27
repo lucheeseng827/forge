@@ -15,7 +15,7 @@ Two shapes, independently toggleable:
 
 ```sh
 # from the OCI registry (no checkout needed):
-helm install forge oci://registry-1.docker.io/mancube/forge-chart --version 0.4.0 \
+helm install forge oci://registry-1.docker.io/mancube/forge-chart --version 0.4.1 \
   --set 'serveBatch.workers={http://vllm-0.engines.svc:8000}' \
   --set 'serveBatch.apiKey=<key>'
 
@@ -28,7 +28,7 @@ helm install forge deploy/helm/forge \
 
 The default image is the official multi-arch `docker.io/mancube/forge`
 (linux/amd64 + linux/arm64, ~5 MB, FROM scratch). Building your own instead:
-`docker build -t <registry>/forge:v0.4.0 .` from the repo root, push it, and
+`docker build -t <registry>/forge:v0.4.1 .` from the repo root, push it, and
 set `image.repository` (and `image.tag` if yours differs).
 
 Then any OpenAI SDK pointed at `http://<service>:8080/v1` runs its batch flow

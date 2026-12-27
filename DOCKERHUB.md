@@ -33,12 +33,18 @@ GPUs; your engines stay where they are, and the boxes on the right are yours.
 
 | Tag | What |
 |---|---|
-| `latest`, `v0.4.0` | multi-arch manifest: `linux/amd64` + `linux/arm64` |
-| `v0.4.0-amd64`, `v0.4.0-arm64` (and prior versions) | pinned single-arch |
+| `latest`, `v0.4.1` | multi-arch manifest: `linux/amd64` + `linux/arm64` |
+| `v0.4.1-amd64`, `v0.4.1-arm64` (and prior versions) | pinned single-arch |
 
-Pin a version tag (`mancube/forge:v0.4.0`) in anything you deploy; `latest` moves.
+Pin a version tag (`mancube/forge:v0.4.1`) in anything you deploy; `latest` moves.
 
 ## What's new
+
+**v0.4.1** — dependencies with known vulnerabilities are updated.
+
+- **Security:** the TLS client that reaches your engines, URL and JSON parsing, and the
+  bundled SQLite behind checkpoints. We know of no attack on forge that uses them.
+- Checkpoints from v0.4.0 open unchanged.
 
 **v0.4.0** — forge looks after the fleet it is given.
 
@@ -98,7 +104,7 @@ Full history: [CHANGELOG.md](https://github.com/lucheeseng827/forge/blob/main/CH
 # input.jsonl: one OpenAI Batch-format request per line, keyed by custom_id
 docker run --rm --network host --user "$(id -u):$(id -g)" \
   -v "$PWD:/work" -w /work \
-  mancube/forge:v0.4.0 \
+  mancube/forge:v0.4.1 \
   run --input input.jsonl \
       --workers http://gpu1:8000,http://gpu2:8000 \
       --engine vllm --concurrency 256 \
@@ -110,9 +116,9 @@ Kill it mid-run (or lose the box) and run the same command again — it
 re-run, and `verify` proves every input id reached a terminal result.
 
 ```sh
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work mancube/forge:v0.4.0 \
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work mancube/forge:v0.4.1 \
   status --checkpoint state.db          # counts, success rate, failure mix
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work mancube/forge:v0.4.0 \
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work mancube/forge:v0.4.1 \
   verify --input input.jsonl --results results.jsonl
 ```
 
@@ -125,7 +131,7 @@ forge cannot create its checkpoint there and stops with
 
 ```sh
 docker run --rm -p 8080:8080 -v forge-data:/data -e FORGE_API_KEY \
-  mancube/forge:v0.4.0 \
+  mancube/forge:v0.4.1 \
   serve-batch --listen 0.0.0.0:8080 --data-dir /data \
     --workers http://gpu1:8000 --engine vllm --concurrency 256
 ```
@@ -147,7 +153,7 @@ unauthenticated liveness route; everything else requires the bearer key.
 The chart is published as an OCI artifact right beside this image:
 
 ```sh
-helm install forge oci://registry-1.docker.io/mancube/forge-chart --version 0.4.0 \
+helm install forge oci://registry-1.docker.io/mancube/forge-chart --version 0.4.1 \
   --set 'serveBatch.workers={http://vllm-0.engines.svc:8000}' \
   --set 'serveBatch.apiKey=<bearer key>'
 ```
