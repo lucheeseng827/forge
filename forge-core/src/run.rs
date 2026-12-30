@@ -4,8 +4,9 @@
 //! re-queue anything a dead/spot-killed worker left leased. No task graph, no
 //! sequencing, no successors — a homogeneous work-distribution loop.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::future::{join, join_all, select, Either};
@@ -13,6 +14,9 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::Notify;
 
 use crate::error::ForgeError;
+use crate::models::{place, Candidate, Placement};
+use crate::now_ms;
+use crate::reserve::Reserve;
 use crate::retry::RetryPolicy;
 use crate::traits::{Queue, ResultStore, Worker};
 use crate::types::{Item, ItemResult, JobTotals, TokenUsage};
@@ -62,26 +66,81 @@ fn adaptive_lease(base: Duration, max: Duration, peak_ms: u64) -> Duration {
     grown.clamp(base, ceiling)
 }
 
+/// The leases a run has out.
+///
+/// A lease is how long an item may take once a worker has begun on it. One that still waits
+/// for a slot, because other batches have the endpoint, keeps its lease however long that
+/// takes: let go, it would be leased and run a second time.
+#[derive(Default)]
+struct Leases(Mutex<HashMap<String, Lease>>);
+
+struct Lease {
+    attempt: u32,
+    until: Instant,
+    started: Option<Instant>,
+}
+
+impl Leases {
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+
+    fn take(&self, items: &[Item], until: Instant) {
+        let mut out = self.0.lock().unwrap();
+        for item in items {
+            let lease = Lease {
+                attempt: item.attempts,
+                until,
+                started: None,
+            };
+            out.insert(item.custom_id.clone(), lease);
+        }
+    }
+
+    /// Unless it has been leased again since.
+    fn with(&self, item: &Item, then: impl FnOnce(&mut HashMap<String, Lease>)) {
+        let mut out = self.0.lock().unwrap();
+        let current = out.get(&item.custom_id);
+        if current.is_some_and(|l| l.attempt == item.attempts) {
+            then(&mut out);
+        }
+    }
+
+    fn start(&self, item: &Item, now: Instant) {
+        self.with(item, |out| {
+            let lease = out.get_mut(&item.custom_id).expect("checked present");
+            lease.started = Some(now);
+        });
+    }
+
+    fn end(&self, item: &Item) {
+        self.with(item, |out| {
+            out.remove(&item.custom_id);
+        });
+    }
+
+    /// Those to be renewed for `lease_for`, taken as renewed: past half of it, and not long
+    /// enough for an item that begins now, or began only after a wait.
+    fn due(&self, now: Instant, lease_for: Duration) -> Vec<(String, u32)> {
+        let mut out = self.0.lock().unwrap();
+        let mut due = Vec::new();
+        for (id, lease) in out.iter_mut() {
+            let owed = lease.started.unwrap_or(now) + lease_for.mul_f32(0.9);
+            if owed > lease.until && lease.until < now + lease_for / 2 {
+                lease.until = now + lease_for;
+                due.push((id.clone(), lease.attempt));
+            }
+        }
+        due
+    }
+}
+
 /// What a single item's dispatch resolved to (folded into [`JobTotals`]).
 enum Dispatched {
     Done(TokenUsage),
     Dead,
     /// The worker failed, not the item: it went back to the queue for another worker.
     Returned,
-}
-
-/// Fold one completed dispatch into the run's totals, or stop the run on a fatal error.
-fn tally(
-    outcome: Result<Dispatched, ForgeError>,
-    totals: &mut JobTotals,
-) -> Result<(), ForgeError> {
-    match outcome? {
-        Dispatched::Done(usage) => totals.record_done(&usage),
-        Dispatched::Dead => totals.items_dead += 1,
-        // Not terminal: it is counted when some worker finishes it.
-        Dispatched::Returned => {}
-    }
-    Ok(())
 }
 
 /// Tunables for a run. Defaults are conservative; the CLI overrides from flags.
@@ -259,6 +318,21 @@ async fn next_or_probed<F: std::future::Future>(
     }
 }
 
+/// Who may take what, kept while a run goes on. See [`BatchRun::refresh`].
+#[derive(Default)]
+struct Placed {
+    /// The fleet the rest was worked out for.
+    fleet: Vec<Candidate>,
+    /// The models the items name; `None` until a worker says what it serves.
+    named: Option<Vec<String>>,
+    now: Placement,
+    /// Workers the operator has been told get nothing.
+    told_idle: Vec<usize>,
+    /// How many items to give to the workers that are a reserve.
+    reserve_takes: u64,
+    told_reserve: bool,
+}
+
 /// Drives a queue, a set of interchangeable workers, and a result store to
 /// completion. Generic over the three traits so the same loop runs over SQLite +
 /// HTTP + JSONL today and other backends later, with zero `dyn` dispatch.
@@ -273,6 +347,9 @@ pub struct BatchRun<Q, W, S> {
     peak_latency_ms: AtomicU64,
     /// Items finished since the last [`Queue::record_progress`].
     finished: AtomicU64,
+    leases: Leases,
+    /// Set when some workers are only there to meet a deadline, and there is one.
+    reserve: Option<Mutex<Reserve>>,
     /// Cooperative stop signal. See [`BatchRun::with_shutdown`].
     shutdown: Option<Arc<AtomicBool>>,
 }
@@ -293,6 +370,8 @@ where
             cfg: RunConfig::default(),
             peak_latency_ms: AtomicU64::new(0),
             finished: AtomicU64::new(0),
+            leases: Leases::default(),
+            reserve: None,
             shutdown: None,
         }
     }
@@ -325,11 +404,88 @@ where
         self
     }
 
+    /// When the job is due, in epoch milliseconds: what the workers that are a
+    /// [`reserve`](crate::WorkerSpec::reserve) go by. They are given as many items as the
+    /// others will not get to by then, going by how fast those have been. Without a deadline
+    /// they are given only items that no other worker may take.
+    ///
+    /// Nothing is stopped when the time has passed. A fleet that is all reserve is an
+    /// ordinary fleet.
+    pub fn with_deadline(mut self, due: i64) -> Self {
+        let reserve = |w: &W| w.spec().reserve;
+        let mixed = self.workers.iter().any(reserve) && !self.workers.iter().all(reserve);
+        self.reserve = mixed.then(|| Mutex::new(Reserve::new(due, now_ms())));
+        self
+    }
+
+    /// How many more items the reserve is to be given now. `left` are not finished, and `wf`
+    /// is what each worker has of them.
+    fn reserve_takes(&self, left: u64, wf: &[usize]) -> u64 {
+        let Some(reserve) = &self.reserve else {
+            return 0;
+        };
+        let has = |reserve: bool| -> usize {
+            let those = self.workers.iter().zip(wf);
+            those
+                .filter(|(w, _)| w.spec().reserve == reserve)
+                .map(|(_, n)| n)
+                .sum()
+        };
+        let slowest = self.peak_latency_ms.load(Ordering::Relaxed) as i64;
+        let left = left.saturating_sub(has(true) as u64);
+        let mut reserve = reserve.lock().unwrap();
+        reserve.takes(now_ms(), left, has(false), slowest)
+    }
+
+    /// Fold one completed dispatch into the run's totals, or stop the run on a fatal error.
+    fn tally(
+        &self,
+        worker: usize,
+        outcome: Result<Dispatched, ForgeError>,
+        totals: &mut JobTotals,
+    ) -> Result<(), ForgeError> {
+        match outcome? {
+            Dispatched::Done(usage) => totals.record_done(&usage),
+            Dispatched::Dead => totals.items_dead += 1,
+            // Not terminal: it is counted when some worker finishes it.
+            Dispatched::Returned => return Ok(()),
+        }
+        if let Some(reserve) = &self.reserve {
+            if !self.workers[worker].spec().reserve {
+                reserve.lock().unwrap().others_finished_one();
+            }
+        }
+        Ok(())
+    }
+
+    /// Why nothing is ready, for the operator.
+    fn why_none_ready(&self) -> String {
+        let why: Vec<String> = self
+            .workers
+            .iter()
+            .filter_map(|w| Some(format!("{}: {}", w.spec().worker_id, w.why_not_ready()?)))
+            .collect();
+        match why.is_empty() {
+            true => "check --workers / engine health".into(),
+            false => why.join("; "),
+        }
+    }
+
     /// Whether a cooperative stop has been requested.
     fn stopping(&self) -> bool {
         self.shutdown
             .as_ref()
             .is_some_and(|f| f.load(Ordering::Relaxed))
+    }
+
+    /// Adaptive TTL: grow with observed latency so a slow generation isn't re-queued
+    /// mid-flight, capped at `lease_max`.
+    fn lease_for(&self) -> Duration {
+        adaptive_lease(
+            self.cfg.lease_for,
+            self.cfg.lease_max,
+            self.peak_latency_ms.load(Ordering::Relaxed),
+        )
     }
 
     /// Borrow the queue (e.g. for a `status`/`sweep` command sharing the handle).
@@ -338,8 +494,15 @@ where
     }
 
     /// Whether any worker is currently marked ready.
-    fn any_ready(&self) -> bool {
+    pub fn any_ready(&self) -> bool {
         self.workers.iter().any(|w| w.is_ready())
+    }
+
+    /// Whether any worker is up, also one that takes nothing for a
+    /// [reason of its own](Worker::why_not_ready).
+    pub fn any_up(&self) -> bool {
+        let up = |w: &W| w.is_ready() || w.why_not_ready().is_some();
+        self.workers.iter().any(up)
     }
 
     /// Probe every worker (best-effort) to refresh cached readiness and load. At once,
@@ -379,24 +542,102 @@ where
         }
     }
 
+    /// Bring `placed` up to date with the fleet. Almost always there is nothing to do.
+    async fn refresh(&self, placed: &mut Placed) -> Result<(), ForgeError> {
+        let fleet: Vec<Candidate> = self
+            .workers
+            .iter()
+            .map(|w| Candidate {
+                ready: w.is_ready(),
+                held_back: w.spec().reserve && placed.reserve_takes == 0,
+                models: w.models(),
+            })
+            .collect();
+        if fleet == placed.fleet {
+            return Ok(());
+        }
+        // Reading what the items name means reading all of them. Workers that all serve the
+        // same can do without: every item may go to any of them.
+        let differ = fleet.iter().any(|w| w.models != fleet[0].models);
+        if placed.named.is_none() && differ {
+            placed.named = Some(self.queue.models().await?.unwrap_or_default());
+        }
+        placed.fleet = fleet;
+        self.place_again(placed).await
+    }
+
+    async fn place_again(&self, placed: &mut Placed) -> Result<(), ForgeError> {
+        let named = placed.named.as_deref().unwrap_or_default();
+        let mut now = place(named, &placed.fleet);
+        if !now.waiting.is_empty() {
+            // The items of that model may be finished by now.
+            let left = self.queue.models().await?.unwrap_or_default();
+            now.waiting.retain(|m| left.contains(m));
+        }
+        for &g in &now.idle {
+            if !placed.told_idle.contains(&g) {
+                placed.told_idle.push(g);
+                tracing::info!(
+                    worker = %self.workers[g].spec().worker_id,
+                    serves = ?placed.fleet[g].models.as_ref().map(|m| &m.names),
+                    "worker is given nothing: no item left names a model it serves"
+                );
+            }
+        }
+        if now.waiting != placed.now.waiting {
+            if !now.waiting.is_empty() {
+                tracing::warn!(
+                    models = ?now.waiting,
+                    "no worker that is up serves these; their items wait"
+                );
+            }
+            self.note_waiting(&now.waiting).await;
+        }
+        placed.now = now;
+        Ok(())
+    }
+
+    /// For `forge status`, so failing to costs only that.
+    async fn note_waiting(&self, models: &[String]) {
+        if let Err(e) = self.queue.record_waiting(models).await {
+            tracing::debug!(error = %e, "could not record what the run is waiting for");
+        }
+    }
+
     /// Submit one item, checkpoint its result, and ack/dead-letter it. The unit of
     /// concurrency — many of these run at once, throttled by each worker's own
     /// in-flight semaphore. Returns `Err` only on a queue/store failure (a fatal,
     /// stop-the-run condition). A failed item is dead-lettered here; an item whose
     /// *worker* failed goes back to the queue.
     async fn dispatch_one(&self, worker: &W, item: &Item) -> Result<Dispatched, ForgeError> {
+        let done = self.dispatch_leased(worker, item).await;
+        self.leases.end(item);
+        done
+    }
+
+    async fn dispatch_leased(&self, worker: &W, item: &Item) -> Result<Dispatched, ForgeError> {
         // Time the WHOLE submit (retries + backoff included), not just a successful
         // result's reported latency. `Worker::submit` owns the retry loop and only
         // returns `Err` after exhaustion, so a slow retry storm or a slow terminal
         // failure must still raise the observed peak — otherwise `lease_for` stays too
         // short, the reaper reclaims a still-running item, and the coordinator
-        // dispatches a duplicate. Fed on both branches.
-        let started = Instant::now();
-        let outcome = worker.submit(item).await;
-        self.peak_latency_ms
-            .fetch_max(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        // dispatches a duplicate. Fed on both branches. From when the item's turn came: a
+        // wait for a slot says nothing of how long an item takes.
+        let began = OnceLock::new();
+        let leases = &self.leases;
+        let started = || {
+            let now = Instant::now();
+            let _ = began.set(now);
+            leases.start(item, now);
+        };
+        let outcome = worker.submit_telling(item, &started).await;
+        if let Some(began) = began.get() {
+            self.peak_latency_ms
+                .fetch_max(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+        }
         match outcome {
-            Ok(result) => {
+            Ok(mut result) => {
+                result.zone = worker.spec().zone.clone();
                 // Checkpoint BEFORE ack — the load-bearing exactly-once-effect ordering.
                 self.store.put(&result).await?;
                 // Lease-fenced by the item's lease generation. A `false` here means
@@ -446,7 +687,8 @@ where
                     other => other,
                 };
                 tracing::warn!(custom_id = %item.custom_id, error = %err, "dead-lettering item");
-                let dead = ItemResult::failed(item, worker.spec().worker_id.clone(), &err);
+                let mut dead = ItemResult::failed(item, worker.spec().worker_id.clone(), &err);
+                dead.zone = worker.spec().zone.clone();
                 self.store.dead_letter(&dead).await?;
                 let quarantined = self
                     .queue
@@ -502,10 +744,16 @@ where
     /// The dispatch loop behind [`run`](Self::run). `probed` fires after each re-probe.
     async fn dispatch_all(&self, probed: &Notify) -> Result<JobTotals, ForgeError> {
         let mut totals = JobTotals::default();
+        // Of an earlier call that ended with items in flight, which are nobody's now.
+        self.leases.clear();
         let mut rr: usize = 0;
         // When the fleet first went unready; we give up once `ready_grace` of
         // wall-clock has actually elapsed (not a rounded count of poll cycles).
         let mut idle_since: Option<Instant> = None;
+        // When all that was left began to wait for workers that are down.
+        let mut waiting_since: Option<Instant> = None;
+        let mut placed = Placed::default();
+        self.note_waiting(&[]).await;
         // The sliding window of in-flight dispatches. Futures borrow `&self`, so
         // there is still no spawn / Arc / Send requirement. Each future resolves to
         // `(worker index, outcome)` so the per-worker in-flight ledger below stays
@@ -534,7 +782,7 @@ where
             if self.stopping() {
                 if let Some((widx, outcome)) = in_flight.next().await {
                     wf[widx] -= 1;
-                    tally(outcome, &mut totals)?;
+                    self.tally(widx, outcome, &mut totals)?;
                     continue;
                 }
                 // Window empty: every dispatched item reached a terminal state and was
@@ -553,6 +801,10 @@ where
             if last_reap.is_none_or(|t| t.elapsed() >= self.cfg.poll_interval)
                 || in_flight.is_empty()
             {
+                let due = self.leases.due(Instant::now(), self.lease_for());
+                if !due.is_empty() {
+                    self.queue.renew(&due, self.lease_for()).await?;
+                }
                 let reaped = self.queue.reap().await?;
                 if reaped > 0 {
                     tracing::debug!(reaped, "re-queued expired leases");
@@ -571,90 +823,164 @@ where
                         if let Some((widx, outcome)) = next_or_probed(&mut in_flight, probed).await
                         {
                             wf[widx] -= 1;
-                            tally(outcome, &mut totals)?;
+                            self.tally(widx, outcome, &mut totals)?;
                         }
                         continue;
                     }
                     if self.queue.counts().await?.is_drained() {
                         break;
                     }
+                    if idle_since.is_none() {
+                        // Once, and not at every poll: it can take until the next day.
+                        tracing::warn!(
+                            why = %self.why_none_ready(),
+                            "no ready worker; waiting for the fleet"
+                        );
+                    }
                     let waited = idle_since.get_or_insert_with(Instant::now).elapsed();
                     if waited >= self.cfg.ready_grace {
                         return Err(ForgeError::WorkerUnavailable {
                             reason: format!(
-                                "no worker became ready within {:?}; check --workers / engine health",
-                                self.cfg.ready_grace
+                                "no worker became ready within {:?}; {}",
+                                self.cfg.ready_grace,
+                                self.why_none_ready()
                             ),
                             item_sent: false,
                         });
                     }
-                    tracing::warn!("no ready worker; waiting for the fleet");
                     tokio::time::sleep(self.cfg.poll_interval).await;
                     continue;
                 }
             }
             idle_since = None; // a worker is ready
 
-            // The ready fleet (by global index) and each member's FREE slots right
-            // now — its current window minus what it already has in flight. The window
-            // and not the declared cap: a worker that has backed off to one request at a
-            // time would otherwise still be leased a full cap's worth, and those items
-            // would sit behind its limiter, lease clocks running, while its peers idle.
-            let ready: Vec<usize> = self
-                .workers
-                .iter()
-                .enumerate()
-                .filter(|(_, w)| w.is_ready())
-                .map(|(g, _)| g)
-                .collect();
-            let free: Vec<usize> = ready
-                .iter()
-                .map(|&g| self.workers[g].window().max(1).saturating_sub(wf[g]))
-                .collect();
-
-            // Top the window up. Lease only what has a free slot to start on RIGHT
-            // NOW, so no leased item sits idle (with its lease clock running) behind
-            // a busy worker's semaphore. `lease_batch` is the per-round-trip ceiling.
-            let deficit = free.iter().sum::<usize>().min(self.cfg.lease_batch);
-            if deficit > 0 {
-                // Adaptive TTL: grow with observed latency so a slow generation isn't
-                // re-queued mid-flight, capped at `lease_max`.
-                let lease_for = adaptive_lease(
-                    self.cfg.lease_for,
-                    self.cfg.lease_max,
-                    self.peak_latency_ms.load(Ordering::Relaxed),
+            // Top the window up, one group of workers that may take the same items at a
+            // time. Nearly every fleet is one group.
+            let left = (at_start.pending + at_start.leased)
+                .saturating_sub(totals.items_done + totals.items_dead);
+            placed.reserve_takes = self.reserve_takes(left, &wf);
+            if placed.reserve_takes > 0 && !placed.told_reserve {
+                placed.told_reserve = true;
+                tracing::info!(
+                    items = placed.reserve_takes,
+                    "the job would not be done in time without the reserve; giving it some"
                 );
+            }
+            self.refresh(&mut placed).await?;
+            let mut to_reserve = usize::try_from(placed.reserve_takes).unwrap_or(usize::MAX);
+            let mut leased = 0;
+            for group in &placed.now.groups {
+                // Each member's FREE slots right now — its current window minus what it
+                // already has in flight. The window and not the declared cap: a worker that
+                // has backed off to one request at a time would otherwise still be leased a
+                // full cap's worth, and those items would sit behind its limiter, lease
+                // clocks running, while its peers idle.
+                let mut allowed = to_reserve;
+                let free: Vec<usize> = group
+                    .workers
+                    .iter()
+                    .map(|&g| {
+                        let free = self.workers[g].window().max(1).saturating_sub(wf[g]);
+                        // Held back, and in a group: it takes what nobody else may.
+                        if !self.workers[g].spec().reserve || placed.reserve_takes == 0 {
+                            return free;
+                        }
+                        let free = free.min(allowed);
+                        allowed -= free;
+                        free
+                    })
+                    .collect();
+                // Lease only what has a free slot to start on RIGHT NOW, so no leased item
+                // sits idle (with its lease clock running) behind a busy worker's
+                // semaphore. `lease_batch` is the per-round-trip ceiling.
+                let deficit = free.iter().sum::<usize>().min(self.cfg.lease_batch);
+                if deficit == 0 {
+                    continue;
+                }
+                let lease_for = self.lease_for();
                 if lease_for > self.cfg.lease_for {
                     tracing::debug!(?lease_for, "lease TTL grown to cover observed latency");
                 }
-                let batch = self.queue.lease(deficit, lease_for).await?;
-
-                if batch.is_empty() && in_flight.is_empty() {
-                    if self.queue.counts().await?.is_drained() {
-                        break;
-                    }
-                    // Work is leased elsewhere (e.g. an expired-but-unreaped lease);
-                    // wait, then reap + re-poll.
-                    tokio::time::sleep(self.cfg.poll_interval).await;
-                    continue;
-                }
+                let batch = match &group.models {
+                    None => self.queue.lease(deficit, lease_for).await?,
+                    Some(models) => self.queue.lease_models(models, deficit, lease_for).await?,
+                };
+                leased += batch.len();
+                self.leases.take(&batch, Instant::now() + lease_for);
 
                 // The per-item worker pick is the **load-aware** assignment (B3) — a
-                // synchronous pre-computed index over each ready worker's FREE slots
-                // (never its full capacity), biased toward the least-loaded engine
-                // when metrics are available and capacity-bounded round-robin
-                // otherwise — so a saturated worker is skipped, not queued behind.
-                let loads: Vec<Option<u32>> =
-                    ready.iter().map(|&g| self.workers[g].load()).collect();
+                // synchronous pre-computed index over each worker's FREE slots (never its
+                // full capacity), biased toward the least-loaded engine when metrics are
+                // available and capacity-bounded round-robin otherwise — so a saturated
+                // worker is skipped, not queued behind.
+                let loads: Vec<Option<u32>> = group
+                    .workers
+                    .iter()
+                    .map(|&g| self.workers[g].load())
+                    .collect();
                 let assign =
                     dispatch_assignment(&loads, &free, rr, batch.len(), self.cfg.load_aware);
                 rr = rr.wrapping_add(batch.len());
                 for (i, item) in batch.into_iter().enumerate() {
-                    let g = ready[assign[i]];
+                    let g = group.workers[assign[i]];
                     let worker = &self.workers[g];
                     wf[g] += 1;
+                    // What it was given, not what it could have had: there may be nothing
+                    // left of this group's models, and more of the next one's.
+                    if worker.spec().reserve {
+                        to_reserve = to_reserve.saturating_sub(1);
+                    }
                     in_flight.push(async move { (g, self.dispatch_one(worker, &item).await) });
                 }
+            }
+
+            if leased > 0 {
+                waiting_since = None;
+            } else if in_flight.is_empty() {
+                let counts = self.queue.counts().await?;
+                if counts.is_drained() {
+                    break;
+                }
+                if counts.leased == 0 && waiting_since.is_none() && placed.named.is_some() {
+                    // Enqueued since the models were read, perhaps.
+                    placed.named = self.queue.models().await?;
+                    self.place_again(&mut placed).await?;
+                }
+                // Nothing is leased, and nobody took what is pending: it is all for workers
+                // that are down. If a reserve could take it, its time will come, but only with
+                // a deadline.
+                let waiting = &placed.now.waiting;
+                let stuck = match &self.reserve {
+                    Some(_) => !waiting.is_empty() && !placed.now.in_reserve,
+                    None => !waiting.is_empty() || placed.now.groups.is_empty(),
+                };
+                if counts.leased == 0 && stuck {
+                    let waited = waiting_since.get_or_insert_with(Instant::now).elapsed();
+                    if waited >= self.cfg.ready_grace {
+                        let what = match waiting.is_empty() || placed.now.in_reserve {
+                            true => "are only for workers that are down: one that is up is a \
+                                     reserve, which gets them only when there is a deadline"
+                                .into(),
+                            false => format!(
+                                "name a model that no worker which is up serves ({})",
+                                waiting.join(", ")
+                            ),
+                        };
+                        return Err(ForgeError::WorkerUnavailable {
+                            reason: format!(
+                                "{} item(s) {what}, and none that may serve them came back \
+                                 within {:?}; check --workers / engine health",
+                                counts.pending, self.cfg.ready_grace
+                            ),
+                            item_sent: false,
+                        });
+                    }
+                    self.probe_all().await;
+                }
+                // Or work is leased elsewhere (e.g. an expired-but-unreaped lease); wait,
+                // then reap + re-poll.
+                tokio::time::sleep(self.cfg.poll_interval).await;
+                continue;
             }
 
             // Heartbeat. Emitted from the top of the window loop so it fires while the
@@ -695,7 +1021,7 @@ where
             // probe round ends the wait too: it may have found a worker to give work to.
             if let Some((widx, outcome)) = next_or_probed(&mut in_flight, probed).await {
                 wf[widx] -= 1;
-                tally(outcome, &mut totals)?;
+                self.tally(widx, outcome, &mut totals)?;
             }
         }
 
@@ -714,7 +1040,7 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
-    use crate::{EndpointKind, QueueCounts, WorkerSpec};
+    use crate::{EndpointKind, ModelList, QueueCounts, WorkerSpec};
 
     #[test]
     fn adaptive_lease_grows_with_latency_and_caps() {
@@ -745,6 +1071,20 @@ mod tests {
     struct Fake {
         spec: WorkerSpec,
         lease_is_current: bool,
+        models: Option<Arc<ModelList>>,
+    }
+
+    fn fake(lease_is_current: bool, models: Option<&str>) -> Fake {
+        Fake {
+            spec: WorkerSpec::new("w", "http://unused", EndpointKind::Chat),
+            lease_is_current,
+            models: models.map(|m| {
+                Arc::new(ModelList {
+                    names: vec![m.to_string()],
+                    refuses_others: true,
+                })
+            }),
+        }
     }
 
     impl Queue for Fake {
@@ -766,9 +1106,15 @@ mod tests {
         async fn counts(&self) -> Result<QueueCounts, ForgeError> {
             Ok(QueueCounts::default())
         }
+        async fn models(&self) -> Result<Option<Vec<String>>, ForgeError> {
+            Ok(Some(vec!["a".to_string()]))
+        }
     }
 
     impl Worker for Fake {
+        fn models(&self) -> Option<Arc<ModelList>> {
+            self.models.clone()
+        }
         fn spec(&self) -> &WorkerSpec {
             &self.spec
         }
@@ -801,10 +1147,7 @@ mod tests {
     #[tokio::test]
     async fn an_item_finished_on_a_stale_lease_is_not_counted_as_progress() {
         for (lease_is_current, counted) in [(true, 2), (false, 0)] {
-            let fake = || Fake {
-                spec: WorkerSpec::new("w", "http://unused", EndpointKind::Chat),
-                lease_is_current,
-            };
+            let fake = || fake(lease_is_current, None);
             let run = BatchRun::new(fake(), vec![fake()], fake());
             for id in ["good", "poison"] {
                 let item = serde_json::json!({"custom_id": id, "body": {}});
@@ -812,6 +1155,23 @@ mod tests {
                 run.dispatch_one(&run.workers[0], &item).await.unwrap();
             }
             assert_eq!(run.finished.load(Ordering::Relaxed), counted);
+        }
+    }
+
+    /// It takes a look at every item, and most fleets have no use for the answer.
+    #[tokio::test]
+    async fn what_the_items_name_is_read_only_for_workers_that_differ() {
+        for (serves, read) in [
+            ([None, None], false),
+            ([Some("a"), Some("a")], false),
+            ([Some("a"), Some("b")], true),
+            ([Some("a"), None], true),
+        ] {
+            let fleet = serves.map(|m| fake(true, m)).into();
+            let run = BatchRun::new(fake(true, None), fleet, fake(true, None));
+            let mut placed = Placed::default();
+            run.refresh(&mut placed).await.unwrap();
+            assert_eq!(placed.named.is_some(), read, "{serves:?}");
         }
     }
 

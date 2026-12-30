@@ -70,6 +70,7 @@ impl Worker for CountingWorker {
                 ..Default::default()
             },
             worker_id: self.spec.worker_id.clone(),
+            zone: None,
             latency_ms: 0,
             attempt: item.attempts,
             completed_at: 0,

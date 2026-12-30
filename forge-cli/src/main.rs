@@ -8,6 +8,7 @@
 //! forge is a batch-inference work distributor — it has no DAG, cron, or fleet
 //! provisioning.
 
+mod entry;
 mod fleet;
 mod hooks;
 
@@ -23,11 +24,12 @@ use clap::{Parser, Subcommand, ValueEnum};
 use forge_batch::{serve_batch, BatchConfig, HttpFleet};
 use forge_core::{
     compute_cost, BatchRun, CostInputs, CostReport, EndpointKind, EngineHint, ForgeError,
-    JobTotals, Queue, ResponseCheck, RetryPolicy, RunConfig, UsageSplit, UsageTotals, WorkerSpec,
+    JobTotals, Queue, ResponseCheck, RetryPolicy, RunConfig, UsageSplit, UsageTotals, Worker,
+    WorkerSpec,
 };
 use forge_queue::SqliteQueue;
 use forge_store::JsonlStore;
-use forge_worker::HttpWorker;
+use forge_worker::{HttpWorker, Ledger};
 
 /// One `--workers` entry, resolved.
 struct ParsedWorker {
@@ -36,7 +38,7 @@ struct ParsedWorker {
     engine: Option<EngineArg>,
 }
 
-/// Parse a `--workers` entry: `[name=][engine:]url`.
+/// Parse a `--workers` entry: `[name=][engine:]url`, its options ([`entry`]) taken off.
 ///
 /// Three shapes, in increasing specificity — the first is what every existing
 /// invocation already writes, so nothing breaks:
@@ -117,8 +119,8 @@ enum Exit {
     /// Work remains — items still pending or leased. **`forge resume` is the correct
     /// response**, and it is expected to succeed.
     Incomplete = 2,
-    /// Bad configuration or bad input. Retrying is pointless; a human must change
-    /// something. Never retry on this code.
+    /// Bad configuration or bad input, or a command line that cannot be read. Retrying is
+    /// pointless; a human must change something. Never retry on this code.
     Usage = 3,
     /// Every item reached a terminal state, but some dead-lettered. The run is
     /// finished — this is a success with a caveat, not a failure — but a pipeline
@@ -277,31 +279,19 @@ struct HookArgs {
 }
 
 impl HookArgs {
-    fn complete_hook(&self) -> anyhow::Result<Option<hooks::Hook>> {
-        self.on_complete
-            .as_deref()
-            .map(|t| {
-                hooks::Hook::parse(t).map_err(|e| ForgeError::Config(format!("--on-complete: {e}")))
-            })
-            .transpose()
-            .map_err(Into::into)
+    fn complete_hook(&self) -> Result<Option<hooks::Hook>, ForgeError> {
+        hooks::Hook::from_flag("--on-complete", self.on_complete.as_deref())
     }
 
-    fn stall_hook(&self) -> anyhow::Result<Option<hooks::Hook>> {
-        self.on_stall
-            .as_deref()
-            .map(|t| {
-                hooks::Hook::parse(t).map_err(|e| ForgeError::Config(format!("--on-stall: {e}")))
-            })
-            .transpose()
-            .map_err(Into::into)
+    fn stall_hook(&self) -> Result<Option<hooks::Hook>, ForgeError> {
+        hooks::Hook::from_flag("--on-stall", self.on_stall.as_deref())
     }
 }
 
 /// Worker fleet + dispatch knobs, shared by `run` and `resume`.
 #[derive(clap::Args)]
 struct WorkerArgs {
-    /// Comma-separated worker entries: `[name=][engine:]url`.
+    /// Comma-separated worker entries: `[name=][engine:]url[;option…]`.
     ///
     /// A bare URL uses the fleet-wide `--engine`. Prefix an entry with an engine name
     /// to override it for that worker only, and with `name=` to set its worker id —
@@ -312,8 +302,22 @@ struct WorkerArgs {
     /// lets work spill onto a hosted endpoint when spot capacity disappears:
     ///
     ///   --workers 'http://gpu1:8000,sglang:http://gpu2:8000,spill=openai-api:https://api.openai.com/v1'
-    #[arg(long, value_delimiter = ',', required = true)]
+    ///
+    /// Options follow the URL, each after a `;`:
+    ///
+    ///   `zone=NAME`          where it runs, for --zone
+    ///   `reserve`            give it only what the others will not finish in time
+    ///   `daily-requests=N`   send it at most this many requests a day (UTC); `500k`, `5M`
+    ///   `daily-tokens=N`     stop for the day once its answers have used this many tokens
+    ///
+    ///   --workers 'http://gpu1:8000;zone=eu,spill=openai-api:https://eu.api.example/v1;zone=eu;reserve;daily-tokens=5M'
+    #[arg(long, value_delimiter = ',', required = true, verbatim_doc_comment)]
     workers: Vec<String>,
+    /// Keep the work in these zones, comma-separated: only workers whose entry says
+    /// `;zone=` one of them are given any. `resume` keeps to the zones of the run. For
+    /// `serve-batch` these are the zones of a batch that names none itself.
+    #[arg(long, value_name = "ZONES")]
+    zone: Option<String>,
     /// Engine behind the workers (health-probe shape / concurrency knob only).
     #[arg(long, value_enum, default_value_t = EngineArg::Vllm)]
     engine: EngineArg,
@@ -461,6 +465,10 @@ struct RunArgs {
     /// preprocessing pass (K temp files beside the checkpoint); opt-in.
     #[arg(long, default_value_t = false)]
     prefix_bucket: bool,
+    /// When the job is due, from now: `90m`, `8h`, `2d`. The workers with `;reserve` are
+    /// given what the others will not have finished by then. Nothing stops when it passes.
+    #[arg(long, value_name = "TIME", value_parser = parse_window)]
+    finish_within: Option<Duration>,
     #[command(flatten)]
     workers: WorkerArgs,
     #[command(flatten)]
@@ -478,6 +486,10 @@ struct ResumeArgs {
     out: Option<PathBuf>,
     #[arg(long)]
     checkpoint: PathBuf,
+    /// When the job is due, from now, instead of when the run was told. See `forge run
+    /// --help`.
+    #[arg(long, value_name = "TIME", value_parser = parse_window)]
+    finish_within: Option<Duration>,
     #[command(flatten)]
     workers: WorkerArgs,
     #[command(flatten)]
@@ -502,6 +514,29 @@ struct ServeBatchArgs {
     /// Number of HTTP accept threads sharing the listener.
     #[arg(long, default_value_t = 2)]
     threads: usize,
+    /// End a batch as `expired` once its `completion_window` has passed, as OpenAI does. It
+    /// keeps the results it has, and what it did not finish is in its error file. Without
+    /// this, a late batch goes on running.
+    #[arg(long)]
+    enforce_completion_window: bool,
+    /// Delete a batch this long after it has ended: `12h`, `30d`. Its results, its output and
+    /// error files and its copy of the input go, and so does an uploaded input of that age
+    /// that no batch needs. Without this they are kept until somebody deletes them.
+    #[arg(long, value_name = "TIME", value_parser = parse_window)]
+    retention: Option<Duration>,
+    /// Notify when a batch ends: completed, failed, expired or cancelled. An `http(s)://` URL
+    /// is POSTed the batch object, as `GET /v1/batches/{id}` returns it. Anything else is a
+    /// program to execute with it on stdin.
+    ///
+    /// Prefer the FORGE_ON_COMPLETE environment variable for a URL that is a secret, as a
+    /// chat webhook's is: a flag value is visible to anyone who can list processes.
+    #[arg(
+        long,
+        env = "FORGE_ON_COMPLETE",
+        hide_env_values = true,
+        value_name = "URL_OR_COMMAND"
+    )]
+    on_complete: Option<String>,
     #[command(flatten)]
     workers: WorkerArgs,
 }
@@ -532,6 +567,10 @@ struct RebuildArgs {
     /// --concurrency` would have. Defaults to what `run` defaults to.
     #[arg(long)]
     concurrency: Option<Concurrency>,
+    /// The zones that the lost run was kept to, for a later bare `resume` to keep to as well.
+    /// Nothing else says that it was.
+    #[arg(long, value_name = "ZONES")]
+    zone: Option<String>,
     /// Emit a machine-readable JSON report instead of the human summary.
     #[arg(long)]
     json: bool,
@@ -539,8 +578,7 @@ struct RebuildArgs {
 
 #[derive(clap::Args)]
 struct FleetArgs {
-    /// The same entries `forge run --workers` takes: `[name=][engine:]url`, separated by
-    /// commas.
+    /// The same entries `forge run --workers` takes, separated by commas.
     #[arg(long, value_delimiter = ',', required = true)]
     workers: Vec<String>,
     /// Engine behind the entries that do not name one.
@@ -813,11 +851,71 @@ fn worker_spec(
     fleet_engine: EngineArg,
     endpoint: EndpointKind,
 ) -> anyhow::Result<WorkerSpec> {
+    let (entry, options) = entry::split(entry);
     let parsed = parse_worker_entry(index, entry)?;
     // A per-entry hint wins; otherwise the fleet-wide `--engine` applies, so a
     // single-engine fleet is written exactly as before.
     let engine = parsed.engine.unwrap_or(fleet_engine);
-    Ok(WorkerSpec::new(parsed.id, parsed.url, endpoint).engine_hint(engine.into()))
+    let spec = WorkerSpec::new(parsed.id, parsed.url, endpoint).engine_hint(engine.into());
+    Ok(match options {
+        Some(options) => entry::apply(spec, options)?,
+        None => spec,
+    })
+}
+
+/// How long after now, for a flag like `--finish-within 8h`.
+fn parse_window(s: &str) -> Result<Duration, String> {
+    let secs = forge_core::window_secs(s);
+    let secs = secs.ok_or("expected a whole number of m, h or d, like `90m`, `8h` or `7d`")?;
+    Ok(Duration::from_secs(secs as u64))
+}
+
+/// The zones a flag lists; none when it is not given.
+fn zones_of(flag: &'static str, list: Option<&str>) -> anyhow::Result<Vec<String>> {
+    let zones = list.map(forge_core::parse_zones).transpose();
+    Ok(zones.context(flag)?.unwrap_or_default())
+}
+
+/// The fleet for a job, kept to the zones it may use, and when it is due (epoch
+/// milliseconds).
+///
+/// Both are what the flags say, and else what this checkpoint was started with: a job that
+/// was pinned to a zone must not leave it because a script says only `forge resume`.
+fn fleet_for(
+    queue: &SqliteQueue,
+    checkpoint: &Path,
+    args: &WorkerArgs,
+    concurrency: Concurrency,
+    finish_within: Option<Duration>,
+) -> anyhow::Result<(Vec<HttpWorker>, Option<i64>)> {
+    let (mut zones, recorded) = (args.zones()?, queue.job_zones()?);
+    if zones.is_empty() {
+        zones = recorded;
+    } else if !recorded.is_empty() && recorded != zones {
+        tracing::warn!(
+            ?recorded, given = ?zones,
+            "this job was started for other zones; what is left of it now goes to those given"
+        );
+    }
+    let ledger = Ledger::open(sibling(checkpoint, ".budgets.json"))?;
+    let fleet = args.build_workers(concurrency, ledger)?;
+    let fleet = forge_core::keep_to_zones(fleet, &zones)?;
+
+    let given = finish_within.map(|d| forge_core::now_ms() + d.as_millis() as i64);
+    let due = match given {
+        Some(due) => Some(due),
+        None => queue.job_due()?,
+    };
+    let reserve = |w: &HttpWorker| w.spec().reserve;
+    if due.is_none() && fleet.iter().any(reserve) && !fleet.iter().all(reserve) {
+        let why = "a worker with `;reserve` is used only when the others would miss a deadline: \
+                   give one with --finish-within";
+        return Err(ForgeError::Config(why.into()).into());
+    }
+    queue
+        .record_terms(&zones, given)
+        .context("recording job metadata")?;
+    Ok((fleet, due))
 }
 
 impl WorkerArgs {
@@ -829,6 +927,10 @@ impl WorkerArgs {
             max_attempts: self.max_attempts,
             ..RetryPolicy::default()
         }
+    }
+
+    fn zones(&self) -> anyhow::Result<Vec<String>> {
+        zones_of("--zone", self.zone.as_deref())
     }
 
     /// The resolved [`WorkerSpec`]s (URLs + endpoint + concurrency + engine hint), used
@@ -875,6 +977,9 @@ impl WorkerArgs {
             );
         }
         let specs = self.worker_specs(concurrency)?;
+        if self.probe_secs == 0 && specs.iter().any(|s| s.reserve) {
+            return refuse("`;reserve` works from the probes that --probe-secs 0 turns off");
+        }
         if auto || self.give_way {
             // Where no queue is read there is nothing to mistake, and one hosted API under
             // two names, each with its own key, is a fair way to use it.
@@ -961,7 +1066,11 @@ impl WorkerArgs {
         }
     }
 
-    fn build_workers(&self, concurrency: Concurrency) -> anyhow::Result<Vec<HttpWorker>> {
+    fn build_workers(
+        &self,
+        concurrency: Concurrency,
+        ledger: Arc<Ledger>,
+    ) -> anyhow::Result<Vec<HttpWorker>> {
         self.workers
             .iter()
             .enumerate()
@@ -972,6 +1081,7 @@ impl WorkerArgs {
                     .map(|w| {
                         w.with_retry(self.retry_policy())
                             .with_validation(self.require.into())
+                            .with_ledger(Arc::clone(&ledger))
                     })
                     .with_context(|| format!("building worker {url}"))
             })
@@ -998,7 +1108,20 @@ fn main() -> ExitCode {
 }
 
 async fn run() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        // Not `parse`, which exits with 2: that is `Incomplete` here, and a pipeline would
+        // answer a misspelled flag with `forge resume`. Help and the version come this way
+        // too, and are no mistake.
+        Err(e) => {
+            let _ = e.print();
+            return match e.use_stderr() {
+                true => Exit::Usage,
+                false => Exit::Complete,
+            }
+            .into();
+        }
+    };
     // Flag beats env beats default. An unparseable env var is a warning, not a fatal:
     // refusing to start a six-hour batch over a log-rendering preference would be a
     // worse outcome than printing text.
@@ -1120,8 +1243,10 @@ async fn cmd_serve_batch(a: ServeBatchArgs) -> anyhow::Result<()> {
     let concurrency = a.workers.concurrency.unwrap_or(DEFAULT_CONCURRENCY);
     a.workers.check_flow(concurrency)?;
     let specs = a.workers.worker_specs(concurrency)?;
+    let ledger = Ledger::open(a.data_dir.join("budgets.json"))?;
     let fleet = HttpFleet::new(specs, a.workers.retry_policy(), a.workers.require.into())
-        .context("building the worker fleet")?;
+        .context("building the worker fleet")?
+        .with_ledger(&ledger);
     // A blank key would accept `Bearer ` with nothing after it: refuse it rather than
     // start a server its operator believes is locked.
     let api_key = a
@@ -1137,6 +1262,10 @@ async fn cmd_serve_batch(a: ServeBatchArgs) -> anyhow::Result<()> {
              network in front of it already authenticates every caller."
         );
     }
+    let (finished, news) = tokio::sync::mpsc::unbounded_channel();
+    let target = a.on_complete.as_deref();
+    let hook = hooks::Hook::from_flag("--on-complete / FORGE_ON_COMPLETE", target)?;
+    let hook = hook.map(|h| tokio::spawn(h.fire_for_each(news)));
     let cfg = BatchConfig {
         bind: a.listen.clone(),
         data_dir: a.data_dir,
@@ -1144,6 +1273,10 @@ async fn cmd_serve_batch(a: ServeBatchArgs) -> anyhow::Result<()> {
         fleet,
         run_config: a.workers.run_config(),
         threads: a.threads,
+        finished: hook.is_some().then_some(finished),
+        enforce_completion_window: a.enforce_completion_window,
+        zones: a.workers.zones()?,
+        retention: a.retention,
     };
     let server = serve_batch(cfg).context("starting the batch server")?;
     println!(
@@ -1156,6 +1289,11 @@ async fn cmd_serve_batch(a: ServeBatchArgs) -> anyhow::Result<()> {
     // each batch's `ckpt.db` is left resumable. Without SIGTERM here this never ran
     // under any orchestrator — the process was simply SIGKILLed after the grace period.
     server.shutdown();
+    if let Some(hook) = hook {
+        // A batch that ended just before the signal is still told of. Every delivery has a
+        // time limit, so this ends.
+        let _ = hook.await;
+    }
     Ok(())
 }
 
@@ -1248,6 +1386,24 @@ async fn cmd_run(a: RunArgs) -> anyhow::Result<Exit> {
     queue
         .record_flags(&a.workers.flow_flags())
         .context("recording job metadata")?;
+    // A supervisor that starts the same command again after a crash does not mean to put the
+    // deadline off by as long again.
+    let goes_on = queue.job_due()?.is_some() && !queue.counts().await?.is_drained();
+    if goes_on && a.finish_within.is_some() {
+        tracing::info!(
+            "this job goes on, and is due when it was: `forge resume --finish-within` changes that"
+        );
+    }
+    let finish_within = a.finish_within.filter(|_| !goes_on);
+    // Before the input is read, which can take a while: a fleet that this job may not use is
+    // a mistake to hear of at once.
+    let (workers, due) = fleet_for(
+        &queue,
+        &a.checkpoint,
+        &a.workers,
+        concurrency,
+        finish_within,
+    )?;
     // Rejected (malformed / invalid custom_id) lines are preserved for repair: beside
     // the results for a local run, or beside the checkpoint when results go to a remote
     // object store (there is no local results file to sit next to).
@@ -1291,7 +1447,6 @@ async fn cmd_run(a: RunArgs) -> anyhow::Result<Exit> {
         );
     }
 
-    let workers = a.workers.build_workers(concurrency)?;
     let cfg = a.workers.run_config();
     let watchdog = stall_hook.map(|h| spawn_stall_watchdog(&a.checkpoint, h, a.hooks.stall_secs));
     // The graceful-drain flag: one signal listener, shared by both output paths.
@@ -1304,11 +1459,12 @@ async fn cmd_run(a: RunArgs) -> anyhow::Result<Exit> {
             queue,
             workers,
             cfg,
+            due,
             Arc::clone(&drain),
         )
         .await?
     } else {
-        BatchRun::new(queue, workers, JsonlStore::new(&a.out))
+        batch_run(queue, workers, JsonlStore::new(&a.out), due)
             .with_config(cfg)
             .with_shutdown(Arc::clone(&drain))
             .run()
@@ -1513,6 +1669,19 @@ fn object_job_id(checkpoint: &Path) -> String {
     }
 }
 
+fn batch_run<S: forge_core::ResultStore>(
+    queue: SqliteQueue,
+    workers: Vec<HttpWorker>,
+    store: S,
+    due: Option<i64>,
+) -> BatchRun<SqliteQueue, HttpWorker, S> {
+    let run = BatchRun::new(queue, workers, store);
+    match due {
+        Some(due) => run.with_deadline(due),
+        None => run,
+    }
+}
+
 /// Run the batch into an object-store result sink (feature-gated). The default lean
 /// binary never reaches this with a real store — [`ensure_object_store_build`] bails
 /// first — but the stub keeps the call site compiling without the feature.
@@ -1523,11 +1692,12 @@ async fn run_into_object_store(
     queue: SqliteQueue,
     workers: Vec<HttpWorker>,
     cfg: RunConfig,
+    due: Option<i64>,
     drain: Arc<AtomicBool>,
 ) -> anyhow::Result<JobTotals> {
     let store =
         forge_store::objstore_from_out(out, job).context("opening the object-store output")?;
-    BatchRun::new(queue, workers, store)
+    batch_run(queue, workers, store, due)
         .with_config(cfg)
         .with_shutdown(drain)
         .run()
@@ -1542,6 +1712,7 @@ async fn run_into_object_store(
     _queue: SqliteQueue,
     _workers: Vec<HttpWorker>,
     _cfg: RunConfig,
+    _due: Option<i64>,
     _drain: Arc<AtomicBool>,
 ) -> anyhow::Result<JobTotals> {
     anyhow::bail!("object-store output ({out}) needs `--features object_store`")
@@ -1683,7 +1854,13 @@ async fn cmd_resume(a: ResumeArgs) -> anyhow::Result<Exit> {
     let concurrency = resolve_resume_concurrency(&queue, a.workers.concurrency)?;
     a.workers.check_flow(concurrency)?;
     a.workers.warn_of_dropped(&queue.run_flags()?);
-    let workers = a.workers.build_workers(concurrency)?;
+    let (workers, due) = fleet_for(
+        &queue,
+        &a.checkpoint,
+        &a.workers,
+        concurrency,
+        a.finish_within,
+    )?;
     let cfg = a.workers.run_config();
     // The graceful-drain flag: one signal listener, shared by both output paths.
     let drain = Arc::new(AtomicBool::new(false));
@@ -1695,11 +1872,12 @@ async fn cmd_resume(a: ResumeArgs) -> anyhow::Result<Exit> {
             queue,
             workers,
             cfg,
+            due,
             Arc::clone(&drain),
         )
         .await?
     } else {
-        BatchRun::new(queue, workers, JsonlStore::new(&out))
+        batch_run(queue, workers, JsonlStore::new(&out), due)
             .with_config(cfg)
             .with_shutdown(Arc::clone(&drain))
             .run()
@@ -1768,6 +1946,7 @@ struct RebuildReport {
 /// decide — and a `resume` that silently repaired its own checkpoint would be a
 /// surprising thing for a lease queue to do.
 async fn cmd_rebuild(a: RebuildArgs) -> anyhow::Result<Exit> {
+    let zones = zones_of("--zone", a.zone.as_deref())?;
     let out = a.out.to_string_lossy().into_owned();
     let object_out = is_object_url(&out);
     ensure_object_store_build(&out, object_out)?;
@@ -1992,6 +2171,7 @@ async fn cmd_rebuild(a: RebuildArgs) -> anyhow::Result<Exit> {
     let concurrency = a.concurrency.unwrap_or(DEFAULT_CONCURRENCY);
     queue
         .record_job(&input_raw, &out, concurrency.recorded())
+        .and_then(|()| queue.record_terms(&zones, None))
         .context("recording job metadata")?;
 
     let stats = ingest_any(&queue, &a.input, &staged_rejects)
@@ -2427,6 +2607,9 @@ struct StatusReport {
     items_per_sec: Option<f64>,
     /// Seconds until the rest is finished at that speed.
     eta_secs: Option<u64>,
+    /// Models named by pending items that no worker of the latest run could take, because
+    /// the workers that may serve them were down.
+    waiting_models: Vec<String>,
     /// Terminal items that needed more than one attempt (the retry-cost headline).
     retried: u64,
     /// `attempts → count` over terminal items (done + dead-letter).
@@ -2547,6 +2730,7 @@ async fn cmd_status(a: StatusArgs) -> anyhow::Result<()> {
         success_rate,
         items_per_sec,
         eta_secs: items_per_sec.and_then(|speed| c.eta_secs(speed)),
+        waiting_models: queue.waiting_models()?,
         retried,
         attempts_histogram,
         failure_reasons,
@@ -2576,6 +2760,9 @@ async fn cmd_status(a: StatusArgs) -> anyhow::Result<()> {
         }
         if let Some(eta) = report.eta_secs {
             print!(" eta={}", duration_text(eta));
+        }
+        if !report.waiting_models.is_empty() {
+            print!(" waiting_for_a_worker[{}]", report.waiting_models.join(" "));
         }
         if !report.failure_reasons.is_empty() {
             let parts: Vec<String> = report

@@ -17,7 +17,7 @@ work distributor** — explicitly **NOT** a workflow/DAG scheduler.
 [![Image size](https://img.shields.io/docker/image-size/mancube/forge?sort=semver&label=image)](https://hub.docker.com/r/mancube/forge)
 [![Platforms](https://img.shields.io/badge/platform-linux%2Famd64%20%7C%20arm64-informational)](https://hub.docker.com/r/mancube/forge)
 
-**Status: released.** The current release is **0.4.1**. Each tagged release publishes:
+**Status: released.** The current release is **0.5.0**. Each tagged release publishes:
 - static Linux binaries (x86_64) of `forge` and `forge-agent`, attached to the
   [release](https://github.com/lucheeseng827/forge/releases) with their checksums;
 - the multi-arch image `mancube/forge` (`linux/amd64`, `linux/arm64`), tagged `vX.Y.Z` and
@@ -48,7 +48,8 @@ drop a JSONL. Hosted provider endpoints work too: set `--engine openai-api` or
 `--engine anthropic-api` and export `FORGE_WORKER_API_KEY` (env-only, never
 logged); items in the Anthropic Messages shape (`url: /v1/messages`, e.g.
 straight out of `forge import`) drive an Anthropic-compatible API natively,
-with usage metered into the same cost ledger.
+with usage metered into the same cost ledger. The workers need not serve the same
+model: each item goes to one that serves the `model` it names.
 
 ```sh
 # which endpoints answer, what they serve, how busy they are (sends no inference):
@@ -297,22 +298,24 @@ FORGE_API_KEY="$KEY" forge serve-batch --listen 0.0.0.0:8080 --data-dir ./batchd
 ```
 
 ```python
+import time
 from openai import OpenAI
 client = OpenAI(base_url="http://your-host:8080/v1", api_key=KEY)
-b = client.batches.create(input_file_id=fid, endpoint="/v1/chat/completions",
+f = client.files.create(file=open("prompts.jsonl", "rb"), purpose="batch")
+b = client.batches.create(input_file_id=f.id, endpoint="/v1/chat/completions",
                           completion_window="24h")
-while client.batches.retrieve(b.id).status != "completed":
+while (b := client.batches.retrieve(b.id)).status in ("in_progress", "cancelling"):
     time.sleep(5)
-out = client.files.content(client.batches.retrieve(b.id).output_file_id)
+if b.output_file_id:  # none if it failed, was cancelled, or no request succeeded
+    out = client.files.content(b.output_file_id)
 ```
 
 Real per-item progress (`request_counts` straight from the live queue) and
 spot-safe resume underneath — the things the cloud Batch APIs don't give you.
-(Results become fetchable when the batch reaches `completed`, which is when
+(Results become fetchable when the batch is `completed` or `expired`, which is when
 `output_file_id` is stamped; there is no mid-run partial fetch through the
 OpenAI file contract.) See [`docs/API.md` §4](./docs/API.md#4-batch-rest-api-openai-compatible) for the
-full route table, object shapes, and the honest MVP limits (file upload is raw-body,
-not multipart, today).
+full route table and object shapes.
 
 ## What forge is NOT
 
@@ -460,6 +463,12 @@ down, or autoscales instances.
       people are using it and takes it back when they leave, so a batch can live on GPUs
       that also serve. `--engine-priority N` lets vLLM order the rest. Measured on a
       simulated engine; not yet on a real GPU
+- [x] **Your own GPUs first, inside your borders** *(from 0.5.0)*: an urgent batch goes ahead
+      of a long one on the same GPUs (`forge_priority`). A batch that is pinned to a zone
+      never leaves it, in an outage included. A paid endpoint can be a `;reserve` that gets
+      only what would miss the deadline, with a daily budget in requests or tokens. And
+      `serve-batch --retention 30d` deletes prompts and results when you say. See
+      [Where the work goes](docs/CONFIG.md#where-the-work-goes-zones-a-reserve-and-daily-budgets)
 - [x] **Request-rate ceiling (`governor`, optional):** an opt-in global GCRA req/sec
       cap for a worker (e.g. against a shared engine or a cloud Batch API's RPS limit),
       orthogonal to AIMD — AIMD caps in-flight *concurrency*, this caps the emission

@@ -282,6 +282,6 @@ fn flags_that_mean_nothing_are_not_taken() {
         &["--workers", GPU, "--concurrency", "lots"],
     ] {
         let (code, said) = forge("not-taken", args);
-        assert_eq!(code, 2, "clap's usage error, for {args:?}: {said}");
+        assert_eq!(code, 3, "{args:?}: {said}");
     }
 }

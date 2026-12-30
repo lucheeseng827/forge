@@ -4,7 +4,7 @@
 //! **Doctrine note (read before extending this).** `README.md` "What forge is NOT"
 //! forbids *cron/triggers*. That is **inbound** scheduling: something deciding when
 //! forge runs, or what runs after it. A hook here is strictly **outbound** — forge
-//! reports that its own single run reached a terminal state, and forge still decides
+//! reports that its own run, or a served batch, reached a terminal state, and it decides
 //! nothing about what happens next. It adds no `depends_on`, no successor edge, and
 //! no second item to the queue. The dagron boundary is untouched. If a future change
 //! makes a hook's *response* influence what forge does, that has crossed the line.
@@ -22,7 +22,10 @@
 use std::process::Stdio;
 use std::time::Duration;
 
+use forge_core::ForgeError;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::task::JoinSet;
 
 /// How long a hook gets before it is abandoned. A hook is a courtesy; it must never
 /// hold a finished run open.
@@ -41,6 +44,13 @@ pub enum Hook {
 }
 
 impl Hook {
+    /// Parse the value of `flag`, before any work is done: a typing error in it should not
+    /// be found out at the end of a six-hour job.
+    pub fn from_flag(flag: &str, target: Option<&str>) -> Result<Option<Self>, ForgeError> {
+        let parse = |t| Self::parse(t).map_err(|e| ForgeError::Config(format!("{flag}: {e}")));
+        target.map(parse).transpose()
+    }
+
     /// Parse a `--on-complete` / `--on-stall` value.
     pub fn parse(target: &str) -> Result<Self, String> {
         let t = target.trim();
@@ -75,9 +85,27 @@ impl Hook {
         }
     }
 
+    /// Deliver everything `news` brings, until it closes. Each on its own, so that a target
+    /// that hangs on one does not hold up the next.
+    pub async fn fire_for_each<T: serde::Serialize>(self, mut news: UnboundedReceiver<T>) {
+        let mut firing = JoinSet::new();
+        while let Some(payload) = news.recv().await {
+            while firing.try_join_next().is_some() {}
+            let hook = self.clone();
+            let payload = serde_json::to_value(&payload).unwrap_or_default();
+            firing.spawn(async move { hook.fire(&payload).await });
+        }
+        while firing.join_next().await.is_some() {}
+    }
+
+    /// For the logs. Of an address only the host, because the rest is often the secret: a
+    /// chat webhook's is its path.
     fn describe(&self) -> String {
         match self {
-            Hook::Post(url) => url.clone(),
+            Hook::Post(url) => match url::Url::parse(url) {
+                Ok(url) => url.origin().ascii_serialization(),
+                Err(_) => "an address that is not a URL".to_string(),
+            },
             Hook::Exec(argv) => argv.join(" "),
         }
     }
@@ -91,7 +119,7 @@ impl Hook {
                     .body(body.to_string())
                     .send()
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| e.without_url().to_string())?;
                 let status = resp.status();
                 if status.is_success() {
                     Ok(())
@@ -148,6 +176,14 @@ mod tests {
             other => panic!("expected Exec, got {other:?}"),
         }
         assert!(Hook::parse("   ").is_err());
+    }
+
+    #[tokio::test]
+    async fn the_logs_do_not_get_the_secret_part_of_an_address() {
+        let hook = Hook::parse("http://127.0.0.1:1/services/T0/s3cret?token=s3cret").unwrap();
+        assert_eq!(hook.describe(), "http://127.0.0.1:1");
+        let refused = hook.deliver("{}").await.unwrap_err();
+        assert!(!refused.contains("s3cret"), "{refused}");
     }
 
     #[tokio::test]

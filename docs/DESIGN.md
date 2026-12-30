@@ -235,15 +235,18 @@ for stored results.
 
 ## 6. The backpressure stack
 
-Five mechanisms compose, each answering a different question:
+These mechanisms compose, each answering a different question:
 
 | Layer | Question it answers | Mechanism |
 |---|---|---|
 | Per-worker semaphore | "How many requests may be in flight *here*?" | Hard cap = the engine's own declared limit (`--max-num-seqs` etc.). |
+| Shares (`forge_priority`) | "Whose request goes in next?" | Batches that share a worker have a weight each, and take turns by the slot-*time* they have used, so a batch of long requests gets no more than its share. One that joins late starts even with the others. `forge-worker/src/limit.rs`. |
 | AIMD (always on) | "What is this endpoint's *real* ceiling right now?" | +1 permit per 8 clean 2xx toward the cap; halve on 429/5xx/connection error, the cut paid lazily as permits return. |
 | Pacing (`--concurrency auto`, `--yield`) | "How many does this engine run at once, and who else is using it?" | Moves the ceiling AIMD works under, from the engine's own running and waiting counts at each probe. `forge-worker/src/pace.rs`: a pure function of the readings, with no clock. |
 | Header cooldown (always on) | "What did the endpoint *tell* us to do?" | `Retry-After` / exhausted `x-ratelimit-*` budgets arm a shared per-worker cooldown, waited out at `submit()` entry so the whole fleet backs off in lockstep. Clamped to 120 s. |
 | `governor` (opt-in feature) | "What rate ceiling did the *operator* promise?" | Global GCRA req/s cap per worker — concurrency and rate are different axes. |
+| Model-aware dispatch | "Which workers *can* answer this item?" | Each worker's `/v1/models`, read at every probe, against the item's `model`. `forge-core/src/models.rs`: a pure function of the two. Workers that can take the same items are leased to as one group, and most fleets are one group. A worker that can take several models starts with the one the fewest others can. |
+| Zones, reserve, daily budgets | "May this worker have the item, and is it worth the money?" | A job in a zone never sees the workers outside it. A reserve is held back by `forge-core/src/reserve.rs`: a pure function of the deadline and how fast the others have been. A worker whose budget is spent is not ready. |
 | Load-aware dispatch + `--prefix-bucket` | "Which ready worker, and in what order?" | Bias toward the least-loaded engine (read from its own queue-depth metric, degrading to round-robin); optionally reorder input by `(model, system-prompt)` so the engine's automatic prefix cache stays hot and the hits come back as `cached_tokens`. |
 
 ## 7. What this design offers that alternatives don't

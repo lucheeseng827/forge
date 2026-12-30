@@ -263,6 +263,30 @@ fn lease_blocking(
     Ok(out)
 }
 
+fn renew_blocking(db: &Database, held: &[(String, u32)], until: i64) -> Result<(), ForgeError> {
+    let wtx = db.begin_write().map_err(q)?;
+    {
+        let mut items = wtx.open_table(ITEMS).map_err(q)?;
+        let mut leased = wtx.open_table(LEASED).map_err(q)?;
+        for (cid, attempt) in held {
+            let found = items.get(cid.as_str()).map_err(q)?;
+            let Some(bytes) = found.map(|g| g.value().to_vec()) else {
+                continue;
+            };
+            let mut item = decode(&bytes)?;
+            if item.status != ItemState::Leased || item.attempts != *attempt {
+                continue;
+            }
+            item.leased_until = Some(until);
+            items
+                .insert(cid.as_str(), encode(&item)?.as_slice())
+                .map_err(q)?;
+            leased.insert(cid.as_str(), until).map_err(q)?;
+        }
+    }
+    wtx.commit().map_err(q)
+}
+
 /// Shared body for `ack` / `dead_letter`: a lease-fenced `Leased → terminal`
 /// transition. Returns whether the (still-current) lease was transitioned.
 fn close_blocking(
@@ -410,6 +434,15 @@ impl Queue for RedbQueue {
         })
         .await
         .map_err(join_err)?
+    }
+
+    async fn renew(&self, held: &[(String, u32)], lease_for: Duration) -> Result<(), ForgeError> {
+        let db = Arc::clone(&self.db);
+        let held = held.to_vec();
+        let until = now_ms() + lease_for.as_millis() as i64;
+        tokio::task::spawn_blocking(move || renew_blocking(&db, &held, until))
+            .await
+            .map_err(join_err)?
     }
 
     async fn dead_letter(
@@ -560,6 +593,20 @@ mod tests {
         // attempts persists across the reap → the re-lease bumps it again.
         let again = q.lease(2, Duration::from_secs(300)).await.unwrap();
         assert!(again.iter().all(|i| i.attempts == 2));
+    }
+
+    #[tokio::test]
+    async fn a_renewed_lease_starts_again_and_only_for_its_holder() {
+        let t = TmpDb::new("renew");
+        let q = t.open();
+        q.enqueue(&[item("a"), item("b")]).await.unwrap();
+        q.lease(2, Duration::ZERO).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let held = [("a".to_string(), 1), ("b".to_string(), 7)];
+        q.renew(&held, Duration::from_secs(300)).await.unwrap();
+        assert_eq!(q.reap().await.unwrap(), 1, "b's holder has lost it");
+        assert!(q.ack("a", 1).await.unwrap());
     }
 
     #[tokio::test]

@@ -33,12 +33,36 @@ GPUs; your engines stay where they are, and the boxes on the right are yours.
 
 | Tag | What |
 |---|---|
-| `latest`, `v0.4.1` | multi-arch manifest: `linux/amd64` + `linux/arm64` |
-| `v0.4.1-amd64`, `v0.4.1-arm64` (and prior versions) | pinned single-arch |
+| `latest`, `v0.5.0` | multi-arch manifest: `linux/amd64` + `linux/arm64` |
+| `v0.5.0-amd64`, `v0.5.0-arm64` (and prior versions) | pinned single-arch |
 
-Pin a version tag (`mancube/forge:v0.4.1`) in anything you deploy; `latest` moves.
+Pin a version tag (`mancube/forge:v0.5.0`) in anything you deploy; `latest` moves.
 
 ## What's new
+
+**v0.5.0** — urgent work first, on your own GPUs, inside your borders.
+
+- **Breaking:** an item goes only to a worker that serves the `model` it names. Engines that
+  run one model under different names need the same `--served-model-name`.
+- **Breaking:** a command line that forge cannot read exits with `3`. It was `2`, which means
+  "run `forge resume`". In `--workers`, `;` now begins an endpoint's options.
+- **Breaking:** what `serve-batch` refuses is answered in OpenAI's JSON, and its data is closed
+  to other users of the machine.
+- **Priority:** `forge_priority` in a batch's `metadata` puts it ahead of the others on the
+  same GPUs. `low` goes on slowly and does not stop.
+- **Zones:** `;zone=eu` on a worker, and `--zone eu` or `forge_zone` in `metadata`. The work
+  stays there, also in an outage, and each result says where it was answered.
+- **A reserve:** a `;reserve` endpoint gets only what the others will not finish in time.
+- **Daily budgets:** `;daily-requests=` and `;daily-tokens=` for each endpoint, kept over a
+  restart.
+- **`serve-batch --retention 30d`** deletes old batches, their results and their inputs.
+- **One fleet can serve different models.**
+- **`serve-batch` tells you when a batch ends** (`--on-complete`), can end a late one
+  (`--enforce-completion-window`), and keeps its `metadata`.
+- **`files.create` of the OpenAI SDKs** stores the file and not the form around it, and a
+  refusal says why.
+- Checkpoints and data from v0.4.x carry on where they were. Finish work that is pinned to a
+  zone before you go back to an older version.
 
 **v0.4.1** — dependencies with known vulnerabilities are updated.
 
@@ -104,7 +128,7 @@ Full history: [CHANGELOG.md](https://github.com/lucheeseng827/forge/blob/main/CH
 # input.jsonl: one OpenAI Batch-format request per line, keyed by custom_id
 docker run --rm --network host --user "$(id -u):$(id -g)" \
   -v "$PWD:/work" -w /work \
-  mancube/forge:v0.4.1 \
+  mancube/forge:v0.5.0 \
   run --input input.jsonl \
       --workers http://gpu1:8000,http://gpu2:8000 \
       --engine vllm --concurrency 256 \
@@ -116,9 +140,9 @@ Kill it mid-run (or lose the box) and run the same command again — it
 re-run, and `verify` proves every input id reached a terminal result.
 
 ```sh
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work mancube/forge:v0.4.1 \
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work mancube/forge:v0.5.0 \
   status --checkpoint state.db          # counts, success rate, failure mix
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work mancube/forge:v0.4.1 \
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work mancube/forge:v0.5.0 \
   verify --input input.jsonl --results results.jsonl
 ```
 
@@ -131,7 +155,7 @@ forge cannot create its checkpoint there and stops with
 
 ```sh
 docker run --rm -p 8080:8080 -v forge-data:/data -e FORGE_API_KEY \
-  mancube/forge:v0.4.1 \
+  mancube/forge:v0.5.0 \
   serve-batch --listen 0.0.0.0:8080 --data-dir /data \
     --workers http://gpu1:8000 --engine vllm --concurrency 256
 ```
@@ -153,7 +177,7 @@ unauthenticated liveness route; everything else requires the bearer key.
 The chart is published as an OCI artifact right beside this image:
 
 ```sh
-helm install forge oci://registry-1.docker.io/mancube/forge-chart --version 0.4.1 \
+helm install forge oci://registry-1.docker.io/mancube/forge-chart --version 0.5.0 \
   --set 'serveBatch.workers={http://vllm-0.engines.svc:8000}' \
   --set 'serveBatch.apiKey=<bearer key>'
 ```

@@ -13,7 +13,7 @@ those change.
 - [`forge` CLI](#forge-cli) — `run` / `resume` / `status` / `audit` / `sweep` / `import` / `cost` / `verify` / `export` / `serve-batch`
 - [`forge-agent` CLI](#forge-agent-cli) — `watch` / `run` / `serve`
 - [Cargo features](#cargo-features)
-- [Library defaults](#library-defaults-embedders) (for embedders of `forge-core`)
+- [Library defaults](#library-defaults-for-embedders-of-forge-core) (for embedders of `forge-core`)
 - [State & data formats](#state--data-formats)
 
 ## Environment variables
@@ -27,14 +27,15 @@ those change.
 | `FORGE_WORKER_API_KEY_<WORKER_ID>` | string | — | Per-worker override of the above, for the worker with that id (id upper-cased, every non-alphanumeric byte → `_`, so `spill` reads `FORGE_WORKER_API_KEY_SPILL` and `gpu-1` reads `FORGE_WORKER_API_KEY_GPU_1`). Falls back to the global variable when unset. | A fleet spanning **two hosted providers** — one process-global key cannot be both an OpenAI key and an Anthropic key. Name the workers with `--workers 'name=engine:url'`. |
 
 | `FORGE_API_KEY` | string | — | `forge serve-batch`'s bearer key, the same setting as `--api-key` (the flag wins when both are set). Prefer this form: a flag value sits in `/proc/<pid>/cmdline`, readable by anything that can list processes on the host. A set-but-blank value is a startup error, because an empty key would accept `Bearer ` with nothing after it. `--help` never prints the value. | Any `serve-batch` reachable from beyond loopback. |
+| `FORGE_ON_COMPLETE` | URL or program | — | `forge serve-batch`'s `--on-complete` (the flag wins when both are set). `--help` never prints the value. | The URL is itself a secret, as a chat webhook's is. |
 | `FORGE_COORDINATOR_TOKEN` | string | — | The shared token on the coordinator wire. `forge-agent serve` requires it on every route, and `forge-agent run` sends it. Env-only by design: there is no flag. Required for `serve` on any non-loopback bind (or pass `--insecure-no-auth`). A blank value is a startup error. | Every coordinator its agents reach over a network. Set the same value on the coordinator and every agent. |
 | `FORGE_LOG_FORMAT` | `text` \| `json` | `text` | Log output format for `forge`. `json` emits one JSON object per line for a log shipper. Equivalent to the global `--log-format` flag, which wins when both are set; an unparseable value warns and falls back to `text` rather than refusing to start. Logs go to **stderr** — stdout carries a command's own output, so `--json` payloads stay pipeable. | A deployment shipping logs to Loki/CloudWatch/Datadog. Set it once in the Deployment rather than on every command. |
 | `FORGE_GIT_SHA` | string | — | **Build-time only** (`--build-arg`/`cargo` env at compile time, not read at runtime). Stamps the commit into the startup log line, `forge --version` and `/v1/health`. Deliberately absent rather than guessed when a build does not supply one: a release container has no `.git`, so a `build.rs` that shelled out to git would bake in `unknown` or a stale sha from someone's laptop, and a wrong sha sends someone diffing the wrong commit. | Always, in a release build: `docker build --build-arg FORGE_GIT_SHA="$(git rev-parse --short HEAD)" .` |
 
 That is the whole list. The default binary deliberately reads no env var but
-`RUST_LOG`, `FORGE_LOG_FORMAT`, the opt-in `FORGE_WORKER_API_KEY`, and the two server
-secrets (`FORGE_API_KEY` for `serve-batch`, `FORGE_COORDINATOR_TOKEN` for
-`forge-agent`). With the worker key unset it sends **no** auth headers to workers (see
+`RUST_LOG`, `FORGE_LOG_FORMAT`, the opt-in `FORGE_WORKER_API_KEY`, and the server
+secrets (`FORGE_API_KEY` and `FORGE_ON_COMPLETE` for `serve-batch`,
+`FORGE_COORDINATOR_TOKEN` for `forge-agent`). With the worker key unset it sends **no** auth headers to workers (see
 [OPERATIONS §security](./OPERATIONS.md#security-posture)).
 
 ## `forge` CLI
@@ -54,13 +55,14 @@ Source: `struct WorkerArgs`.
 
 | flag | type | default | what it does | when to change |
 |---|---|---|---|---|
-| `--workers` | comma-separated `[name=][engine:]url` entries | **required** | The BYO OpenAI-compatible endpoints to fan out across. A bare URL uses the fleet-wide `--engine` and is auto-named `w0`, `w1`, … in order (unchanged from before). An `engine:` prefix overrides the hint **for that worker only**, so one run can span vLLM, SGLang and a hosted API. A `name=` prefix sets the worker id, which appears in every result line and selects that worker's key via `FORGE_WORKER_API_KEY_<NAME>`. The engine prefix is unambiguous because it is accepted only when it names a known engine — `http` is not one, so `http://gpu1:8000` stays a plain URL. A URL may end in `/v1`, as OpenAI clients write it, or not. Example: `--workers 'http://gpu1:8000,sglang:http://gpu2:8000,spill=openai-api:https://api.openai.com/v1'`. | Always set. Use the prefixes when the fleet is heterogeneous — notably to spill onto a hosted endpoint when spot capacity disappears. |
+| `--workers` | comma-separated `[name=][engine:]url[;option…]` entries | **required** | The BYO OpenAI-compatible endpoints to fan out across. A bare URL uses the fleet-wide `--engine` and is auto-named `w0`, `w1`, … in order (unchanged from before). An `engine:` prefix overrides the hint **for that worker only**, so one run can span vLLM, SGLang and a hosted API. A `name=` prefix sets the worker id, which appears in every result line and selects that worker's key via `FORGE_WORKER_API_KEY_<NAME>`. The engine prefix is unambiguous because it is accepted only when it names a known engine — `http` is not one, so `http://gpu1:8000` stays a plain URL. A URL may end in `/v1`, as OpenAI clients write it, or not. Example: `--workers 'http://gpu1:8000,sglang:http://gpu2:8000,spill=openai-api:https://api.openai.com/v1'`. Options after the URL say where a worker is, that it is a reserve, and what it may be sent in a day: see [Where the work goes](#where-the-work-goes-zones-a-reserve-and-daily-budgets). | Always set. Use the prefixes when the fleet is heterogeneous — notably to spill onto a hosted endpoint when spot capacity disappears. |
 | `--engine` | `vllm` \| `sglang` \| `llamacpp` \| `router` \| `openai-api` \| `anthropic-api` | `vllm` | Engine hint — affects the health-probe/load-metric shape and (for the two hosted hints) the auth-header style, never the per-item wire contract. Self-hosted hints read a queue-depth metric (vLLM `/metrics`, SGLang `/v1/loads`, from 0.5.8, llama.cpp `/slots`; `router` reads none); hosted hints skip the probe (no `/health` route to ask) and authenticate with `FORGE_WORKER_API_KEY`. | Match your engine so load-aware dispatch has a metric; `router` for a self-balancing front; the `*-api` hints for hosted provider endpoints. |
 | `--endpoint` | `chat` \| `completions` \| `embeddings` \| `messages` | `chat` | Default endpoint for items whose `url` is empty; also the fallback kind for `--require` validation. Items with their own `url` override it per line (`/v1/messages` items validate + meter in the Anthropic Messages shape). | Embedding, legacy-completions, or Anthropic-Messages batches. |
 | `--concurrency` | usize ≥ 1 \| `auto` | `256` (`resume`: the recorded value) | `auto` finds each engine's limit from its own queue: see [Sharing an engine](#finding-an-engines-limit-and-sharing-it). A number is the per-worker in-flight cap = the **ceiling** of the AIMD adaptive limiter (`0` is taken as `1`). Set it to the engine's own knob (vLLM `--max-num-seqs`, SGLang `--max-running-requests`, llama-server `--parallel`). `run` records it in the checkpoint; a bare `resume` reuses the recorded value (an explicit flag overrides, with a warning on divergence), so a resume can never silently restart AIMD at a ceiling the fleet was not configured for. | A number has to match the engine; too high risks engine OOM (AIMD backs off but starts at the ceiling). |
 | `--lease-secs` | u64 (seconds) | `300` | Visibility-timeout **floor**: how long a leased item stays invisible before the reaper re-queues it. | Lower for fast items (quicker crash recovery); raise if items legitimately run long. |
 | `--lease-max-secs` | u64 (seconds) | `1800` | **Cap** on the adaptive lease TTL. The effective TTL grows from `--lease-secs` toward this as the run observes real item latency (2× peak observed latency, clamped). Values below `--lease-secs` are treated as `--lease-secs`. | Bound how long a dead worker's items stay stuck leased. |
 | `--ready-grace-secs` | u64 (seconds) | `60` | How long to wait for ≥1 worker to pass its health probe before erroring out (`no worker became ready within …`). | Slow-booting engines (model load can take minutes). |
+| `--zone` | zone names, comma-separated | *(none: anywhere)* | Send work only to workers whose entry says `;zone=` one of these. `resume` keeps to the zones of the `run` without being told. On `serve-batch`, the zones of a batch that names none. See [Where the work goes](#where-the-work-goes-zones-a-reserve-and-daily-budgets). | Prompts that must not leave a place. |
 | `--probe-secs` | u64 | `5` | Seconds between health and load probes of every worker **while the run works**. This is how soon a worker that came back is given work again, and how fresh the queue depth behind load-aware dispatch is. A worker that dies does not wait for it: the first request to fail against it takes it out of the pool. `0` probes only at the start and when no worker is ready. |
 | `--yield` | bool flag | off | Shares the engines with other traffic. While an engine has requests that are not forge's, forge keeps only `--yield-floor` of its own there, and grows back once they are gone. See [below](#finding-an-engines-limit-and-sharing-it). **Not taken over by `resume`**, which warns if the run had it: give it again. | GPUs that also serve people. |
 | `--yield-floor` | u32 ≥ 1 | `1` | Requests forge keeps in an engine it is giving way on. Needs `--yield`. | Raise it if the batch must keep a minimum pace. |
@@ -114,6 +116,82 @@ What to expect:
 
 Both have been measured against a simulated engine only, not yet against a real GPU.
 
+#### Where the work goes: zones, a reserve and daily budgets
+
+An entry of `--workers` can say more about its endpoint. Options follow the URL, each after
+a `;`, so quote the list in a shell:
+
+```bash
+forge run … --zone eu --finish-within 8h --workers '
+http://gpu1:8000;zone=eu,
+http://gpu2:8000;zone=eu,
+cloud=openai-api:https://eu.api.example/v1;zone=eu;reserve;daily-tokens=5M'
+```
+
+| option | what it does |
+|---|---|
+| `zone=NAME` | Says where the endpoint is, in a word of your own: `eu`, `site-2`, `on-prem`. |
+| `reserve` | It is given only what the other workers will not finish in time. |
+| `daily-requests=N` | It is sent at most this many requests a day, retries included. |
+| `daily-tokens=N` | It is sent nothing more that day once its answers have used this many tokens. |
+
+`N` can end in `k`, `M` or `G`. An option that forge does not know is an error (exit code
+`3`), because a misspelled `zone` would send your data anywhere. `forge fleet` shows what
+each entry says.
+
+**Zones.** With `--zone eu`, only workers that say `;zone=eu` are given anything.
+
+- A worker that does not say where it is gets nothing: it could be anywhere. A zone that no
+  worker is in is an error.
+- **It holds when things go wrong.** If every worker in the zone is down, the job waits and
+  then stops with its items pending, whatever is idle elsewhere.
+- **A bare `forge resume` keeps to the zones of the run**, which the checkpoint remembers.
+  Another `--zone` on `resume` replaces them, with a warning. A `forge rebuild` cannot know
+  them: give it `--zone` too.
+- Each result says where it was answered (`"zone": "eu"`), so you can show it afterwards. The
+  Parquet output has only the `worker_id`.
+- **The names are yours, and so is what they mean.** forge does not check where an endpoint
+  really runs, or what happens to a request behind a gateway. What forge itself writes is on
+  the machine it runs on and where `--out` says, so run it in the zone as well.
+
+**A reserve** is for capacity that costs more: a hosted API behind your own GPUs. Say when
+the job is due with `--finish-within` (`90m`, `8h`, `2d`). In `serve-batch` that is the
+batch's `completion_window`.
+
+- forge watches how fast the other workers go, and gives the reserve the items that they
+  will not have finished by then, with a tenth to spare. If they are fast enough it is
+  given nothing.
+- **It watches first**, for a tenth of the time there is: at least a minute (or a quarter
+  of the time, if that is less), and an hour at most. If the other workers are all down it
+  waits that long too.
+- Nothing stops when the time has passed. The reserve is then given whatever is left.
+- The deadline is kept in the checkpoint, so `forge resume` needs no `--finish-within`. One
+  that is given there replaces it. The same `forge run` started again, as Kubernetes does
+  with a Job, does not: once there are items in the checkpoint, the job is due when it was.
+- An item goes to a worker that serves its `model`. If only a reserve does, the reserve gets
+  it at once, and that includes a model your own engines call by another name: start them
+  with the same `--served-model-name`.
+- `run` and `resume` refuse a reserve without a deadline, and one with `--probe-secs 0`. If
+  every worker is a reserve, they are ordinary workers.
+
+**Daily budgets.** A day begins at 00:00 UTC.
+
+- When a budget is spent, the worker is out of the pool until the next day. Its items go to
+  the others. If there are no others, `run` stops after `--ready-grace-secs` with exit code
+  `1` and says so: `resume` it the next day. `serve-batch` waits, and goes on by itself.
+- **Requests are counted when they are sent**, so the limit is exact. **Tokens are known only
+  when the answer is there**, so what is in flight at that moment goes over the limit. Lower
+  the `--concurrency` for a tighter one.
+- What was spent is kept beside the checkpoint (`<checkpoint>.budgets.json`) or in the data
+  dir (`budgets.json`), so a restart does not begin the day again. A crash can forget the
+  last second. If the file cannot be read, forge refuses to start. If it cannot be saved, the
+  log says so and the work goes on.
+- It counts what **this** job or server sent, by worker name and URL. Two jobs that use the
+  same endpoint have a budget each: give them to one `serve-batch` to share it.
+- It is a limit on what forge sends and not on your bill. Set a limit at the provider too.
+
+`forge-agent` has none of these.
+
 ### `forge run`
 
 | flag | type | default | what it does |
@@ -122,6 +200,7 @@ Both have been measured against a simulated engine only, not yet against a real 
 | `--out` | path **or object-store URL** | **required** | Local path: results JSONL (keyed by `custom_id`, order **not** guaranteed), dead-letters to `<out>.dead.jsonl`. `scheme://` URL (`s3://`/`gs://`/`az://`/`file://`/`memory://`, **needs `--features object_store`** — the default binary fails fast, before ingest): each terminal result is its own object under `<url>/results/<job>/done\|dead/<custom_id>.json`, where `<job>` is the sanitized checkpoint file stem (so distinct runs sharing one `--out` root need distinct checkpoint stems). Either way the value is recorded in the checkpoint so `resume` reuses it. Source: `cmd_run`/`is_object_url`/`object_job_id` in `forge-cli/src/main.rs`. |
 | `--checkpoint` | path | **required** | The SQLite queue/state DB (see [State & data formats](#state--data-formats)). Created if absent. |
 | `--prefix-bucket` | bool flag | off | Reorder the input by shared prompt prefix `(model, system-prompt)` before hydrating, so prefix-similar items are contiguous and the engine's automatic prefix cache (vLLM/SGLang) stays hot across a run of them. Bounded-RAM preprocessing pass (256 temp buckets beside the checkpoint, concatenated in order; only the bucket writers are open, never the corpus). Opt-in; measured ~50% wall-clock elsewhere on prefix-heavy corpora (Daft; vLLM #24320). Source: `forge_shard::bucket::bucket_jsonl`. |
+| `--finish-within` | `90m`, `8h`, `2d` | *(none)* | When the job is due, from now. Used by [workers with `;reserve`](#where-the-work-goes-zones-a-reserve-and-daily-budgets). |
 | *(worker flags)* | | | All of [Worker/dispatch flags](#workerdispatch-flags-shared-by-run-and-resume). |
 
 ### `forge resume`
@@ -131,7 +210,8 @@ Both have been measured against a simulated engine only, not yet against a real 
 | `--checkpoint` | path | **required** | The checkpoint of the interrupted run. |
 | `--concurrency` | usize ≥ 1 \| `auto` | recorded value (`auto` included) | Optional. `resume` reuses the per-worker concurrency the original `run` recorded in the checkpoint; an explicit flag overrides it (warned when diverging). Checkpoints from older builds have no recorded value — pass the flag, or the 256 default is used with a loud warning. |
 | `--out` | path | recorded path | Optional. `resume` normally reuses the output path (or object-store URL) the original `run` recorded; a diverging `--out` is **ignored with a warning**. Only needed for old checkpoints that predate recorded job metadata (otherwise resume errors with `checkpoint has no recorded output path`). Resuming a run whose recorded `--out` is an object-store URL needs an `object_store` build, same as `run`. |
-| *(worker flags)* | | | Same as `run` — the fleet may differ from the original run's. |
+| `--finish-within` | `90m`, `8h`, `2d` | recorded deadline | Optional. When the job is due, from now, instead of when the run was told. |
+| *(worker flags)* | | | Same as `run` — the fleet may differ from the original run's. `--zone` is remembered. |
 
 ### `forge rebuild`
 
@@ -147,6 +227,7 @@ missing. Contacts no worker and issues no inference; the store is read-only.
 | `--checkpoint` | path | **required** | The checkpoint to build. **Must not already exist** — a rebuild into a live checkpoint would be deciding the fate of rows a running coordinator holds leases on, and into a finished one would re-derive state that is already authoritative. Either way it exits `3` (Usage), stating what the existing file holds. With an object-store `--out` the file **stem must match the existing job prefix** (`results/<job>/`), because the job id is derived from it: a rebuild into `rebuilt.db` would send the resume's results to `results/rebuilt/` and leave the job split across two prefixes. Refused with the name to use, before anything is written. |
 | `--batch` | u64 ≥ 1 | `10000` | Ids settled per transaction, and the only memory knob: a page of ids is the peak working set, so the default recovers a 50M-item run in a few MB. `0` is rejected by clap. |
 | `--concurrency` | usize ≥ 1 \| `auto` | `256` | Recorded for the later bare `resume`, exactly as `run` records it. |
+| `--zone` | zone names, comma-separated | *(none)* | The zones the lost run was kept to, recorded for the later bare `resume`. Nothing that survived says what they were. |
 | `--json` | bool flag | off | One machine-readable JSON line (`lines_read/hydrated/rejected/recovered_done/recovered_dead/already_terminal/not_in_input/store_records_unreadable/pending/done/dead/total`). |
 
 Malformed input lines go to `<checkpoint>.reject.jsonl` — beside the checkpoint, not
@@ -237,7 +318,7 @@ health, its model list and its queue depth, and sends **no inference**.
 | `--workers` | as for `run` | **required** | The same entries you will give `run`. |
 | `--engine` | as for `run` | `vllm` | The engine behind entries that do not name one. |
 | `--concurrency` | usize ≥ 1 \| `auto` | `256` | The per-worker cap the run would be given. |
-| `--json` | bool flag | off | One JSON object: `usable`, `total`, `window`, `warnings` and `workers`, which has for each `worker_id`, `url`, `usable`, `problem`, `declared`, `engine`, `models`, `queue_depth`, `window`, `warnings`. |
+| `--json` | bool flag | off | One JSON object: `usable`, `total`, `window`, `warnings` and `workers`, which has for each `worker_id`, `url`, `usable`, `problem`, `declared`, `engine`, `models`, `queue_depth`, `window`, `zone`, `reserve`, `daily_requests`, `daily_tokens`, `warnings`. |
 
 ```text
 $ forge fleet --concurrency 64 --workers http://gpu1:8000,http://gpu2:8000,http://gpu3:8000
@@ -261,19 +342,44 @@ starts as soon as **one** worker is ready.) Warnings do not change the exit code
 - **The engine is not the one declared.** It still works, but its queue depth cannot be
   read, so it is given work in turn rather than by load. An `ENGINE` with a `?` is what
   was declared, for an endpoint that does not say.
-- **No model is served by every worker.** Any item can go to any worker, and fails where
-  its `model` is not served.
+- **No model is served by every worker.** Each is then given only the items that name a
+  model it lists (see [Different models in one fleet](#different-models-in-one-fleet)).
+  Right for a fleet of different models. For one model under several names it leaves
+  engines idle: start them with the same `--served-model-name`.
 - **The same endpoint is listed twice**, which doubles the cap you set for it.
 
 It catches a key problem that a run finds only by failing: an engine started with
 `--api-key` still answers `/health`, so it looks ready, and then refuses every item.
+
+#### Different models in one fleet
+
+`run`, `resume` and `serve-batch` read `/v1/models` from every worker when they probe it,
+and give an item to a worker that lists the `model` it names. One input file can so name a
+chat model and an embedding model that run on different GPUs.
+
+| the item's `model` | goes to |
+|---|---|
+| is listed by some worker | a worker that lists it, or one that has no list. While those are all down the item stays pending, and `forge status` shows `waiting_for_a_worker[…]` |
+| is listed by no worker | any worker that may run it anyway: SGLang and llama.cpp take every name, and a gateway may know more names than it lists. If they are all vLLM, which refuses it, the item fails with vLLM's 404 |
+| is missing or empty | any worker |
+
+- When only waiting items are left, the run gives up after `--ready-grace-secs` with exit
+  code `1`. They are still pending: `forge resume` once the worker is back.
+- A worker that serves several models takes first those that the fewest other workers serve.
+- Names are compared exactly. A worker that lists none of the names in the job is given
+  nothing, and the log says so (`worker is given nothing`).
+- LoRA adapters that vLLM has loaded are in its list, so an item can name one.
+- A worker with no `/v1/models` is given any item, as before. A hosted API is asked until
+  it gives a list, and then not again.
+- The model is not looked at by `forge-agent`, which takes whatever the coordinator has
+  next, nor by the `redb` queue backend.
 
 ### `forge status`
 
 | flag | type | default | what it does |
 |---|---|---|---|
 | `--checkpoint` | path | **required** | Which run to report on. |
-| `--json` | bool flag | off | One machine-readable JSON line (`pending/leased/done/dead/total/success_rate/items_per_sec/eta_secs/retried/attempts_histogram/failure_reasons`). |
+| `--json` | bool flag | off | One machine-readable JSON line (`pending/leased/done/dead/total/success_rate/items_per_sec/eta_secs/waiting_models/retried/attempts_histogram/failure_reasons`). |
 | `--prometheus` | bool flag | off | Prometheus text-exposition metrics (`forge_items`, `forge_failures`, `forge_retried`, `forge_success_rate`, `forge_items_per_second`, `forge_eta_seconds`) for a textfile collector / scrape. Takes precedence over `--json`. |
 
 While a run is working on the checkpoint, `status` also says how fast it is going and how
@@ -281,6 +387,10 @@ much longer it needs: `items_per_sec=17.6 eta=2h14m`. The speed is that of the l
 minutes at most, so it follows a GPU that joins or dies. Both are left out (`null` in
 JSON) when nothing is running, in a run's first seconds, and when nothing has finished
 lately. The ETA assumes the rest of the items are like the recent ones.
+
+`waiting_for_a_worker[m]` (`waiting_models` in JSON) names the models of pending items that
+no worker could take when the latest run last looked, because the workers that serve them
+were down.
 
 ### `forge audit`
 
@@ -399,7 +509,10 @@ engine, so unmodified OpenAI-SDK code pointed at forge runs its batch flow. Sour
 | `--data-dir` | path | **required** | Root for uploaded files (`files/`) + per-batch checkpoints & results (`batches/<id>/`). Enough persists here that a **restart resumes**: batches are re-listed, any that drained while the server was down are re-finalized, and any left in flight have their fan-out restarted from the checkpoint. Do **not** run `forge resume` against a served batch — the restarted server is already draining that `ckpt.db`, and a second coordinator on one checkpoint is exactly what the lease fencing exists to prevent. |
 | `--api-key` | string | *(none)*, or `FORGE_API_KEY` | Optional bearer token. When set, every route except `/v1/health` requires `Authorization: Bearer <token>`. Unset means open (trust the network), and an open server on a non-loopback `--listen` logs a warning at startup. **Prefer `FORGE_API_KEY`**: a flag value is visible in the process list. An empty value is refused. |
 | `--threads` | usize | `2` | HTTP accept threads sharing the listener. |
-| *(worker flags)* | | | The [Worker/dispatch flags](#workerdispatch-flags-shared-by-run-and-resume) — the fleet every batch fans out across. `--concurrency` caps each worker for **all** batches together: they share its in-flight limiter, cooldown and readiness. |
+| `--enforce-completion-window` | bool flag | off | End a batch as `expired` once its `completion_window` has passed, as OpenAI does. It keeps its results, and what it did not finish is in its error file. Off, a late batch goes on running and only `projection` and `forge_batches_late` say so. It goes for batches that are already there too: one that is past its window expires as soon as the server starts. See [API.md](./API.md#4-batch-rest-api-openai-compatible). |
+| `--retention` | `12h`, `30d` | *(none: kept until deleted)* | Delete a batch this long after it ended, with its results, its output and error files and its copy of the input, and each uploaded input of that age that no batch needs. See [OPERATIONS.md](./OPERATIONS.md#how-long-serve-batch-keeps-data). |
+| `--on-complete` | URL or program | *(none)*, or `FORGE_ON_COMPLETE` | Told of each batch that ends (completed, failed, expired or cancelled), with the batch object as payload. An `http(s)://` URL is POSTed it; anything else is a program that gets it on stdin. See [OPERATIONS.md](./OPERATIONS.md#when-a-batch-submitted-to-serve-batch-ends). |
+| *(worker flags)* | | | The [Worker/dispatch flags](#workerdispatch-flags-shared-by-run-and-resume) — the fleet every batch fans out across. `--concurrency` caps each worker for **all** batches together: they share its in-flight limiter, cooldown, readiness and daily budget. How they divide it is up to their [`forge_priority`](./API.md#4-batch-rest-api-openai-compatible). |
 
 See [API.md §Batch REST API](./API.md#4-batch-rest-api-openai-compatible) for the routes and the OpenAI object shapes.
 
@@ -478,7 +591,7 @@ its flags. Sources cited per row.
 | `HttpWorker` TCP keepalive | probes after 15 s idle, every 5 s, 3 misses: a host that vanished without closing its connections is noticed in ~30 s, not at the request timeout | `forge-worker/src/lib.rs` `KEEPALIVE_*` |
 | Unanswered health probes | a refused probe or an error status takes the worker out at once; an *unanswered* one only after 10 s of silence, since a saturated engine can be slow to answer. A worker that has never answered gets no such grace. An item whose retries run out during the silence goes back to the queue | `forge-worker/src/lib.rs` `HEALTH_SILENCE` |
 | Load-metric fetch timeout | 2 s (best-effort; failure → load unknown → round-robin) | `forge-worker/src/lib.rs` `fetch_load` |
-| AIMD | additive +1 permit per 8 consecutive 2xx, multiplicative halve on 429/5xx/connection error, bounded `[1, ceiling]`, always on. The ceiling is `concurrency_limit`, or below it while `--concurrency auto` or `--yield` holds it there | `forge-worker/src/lib.rs` `AimdLimit`, `AIMD_INCREASE_AFTER` |
+| AIMD | additive +1 permit per 8 consecutive 2xx, multiplicative halve on 429/5xx/connection error, bounded `[1, ceiling]`, always on. The ceiling is `concurrency_limit`, or below it while `--concurrency auto` or `--yield` holds it there | `forge-worker/src/limit.rs` `Limit`, `AIMD_INCREASE_AFTER` |
 | `--concurrency auto` | starts at 8, holds a full window for 6 readings before trying more, at most 1024 | `forge-worker/src/pace.rs` `AUTO_START`, `HOLD`; `forge-core/src/types.rs` `AUTO_CONCURRENCY_MAX` |
 | Adaptive lease growth | effective TTL = clamp(2 × peak successful-item latency, base, max) | `forge-core/src/run.rs` `adaptive_lease`, `LEASE_LATENCY_FACTOR` |
 | `HttpCoordinator` timeouts | connect 10 s, request 120 s | `forge-agent/src/http.rs` |
@@ -492,7 +605,8 @@ What is on disk and what compatibility is promised — the reference summary.
 | artifact | format | writer | compatibility notes |
 |---|---|---|---|
 | `--checkpoint` (e.g. `.forge/state.db`) | SQLite, WAL mode (`synchronous=NORMAL`, `busy_timeout=60000`) — tables `items` (the queue: `custom_id` PK, state `Pending/Leased/Done/DeadLetter`, attempts, lease), `job` (recorded input/output paths), `shards` (append-only **ingest seek checkpoints**: one `byte_offset_start/end` + `line_start/end` + `lines_hydrated` row per committed hydrate batch; a re-run of an interrupted ingest seeks to the max `byte_offset_end` instead of rescanning, and an offset past the current input's EOF triggers a full rescan) | the single coordinator process | Schema is `CREATE TABLE IF NOT EXISTS` (additive); there is **no `format_version` column yet** — treat a checkpoint as owned by the forge version that created it and finish a run before upgrading. The seek checkpoint assumes the input file is append-only (see [OPERATIONS §troubleshooting](./OPERATIONS.md#troubleshooting-symptom-first)). Source: `forge-queue/src/sqlite.rs` `SCHEMA`, `record_shard`/`hydrated_through`; `forge-shard/src/lib.rs` `ingest_jsonl_with_rejects`. |
-| `<out>` results JSONL | one `{custom_id, response:{status_code, body}, usage, worker_id, latency_ms, attempt, completed_at}` per line, append-only, order-independent | coordinator (store-then-ack) | The stable contract is: keyed by `custom_id`, terminal exactly once across results+dead files. Map by id, never by position. |
+| `<checkpoint>.budgets.json`, or `budgets.json` in the data dir | JSON: the UTC day, and what each worker with a daily budget was sent in it | `run`, `resume`, `serve-batch` | Only written with a [daily budget](#where-the-work-goes-zones-a-reserve-and-daily-budgets). Removing it begins the day again. |
+| `<out>` results JSONL | one `{custom_id, response:{status_code, body}, usage, worker_id, zone, latency_ms, attempt, completed_at}` (`zone` only if the worker has one) per line, append-only, order-independent | coordinator (store-then-ack) | The stable contract is: keyed by `custom_id`, terminal exactly once across results+dead files. Map by id, never by position. |
 | `<out>.dead.jsonl` | same shape with `error:{code, message}` instead of `response` | coordinator | Dead-letter sibling; read automatically by `forge verify`. |
 | `<out>.reject.jsonl` | `{line_no, error, input}` per rejected input line | `run`/`import` ingest | Repair + re-ingest; never blocks the job. When `--out` is an object-store URL the sidecar is `<checkpoint>.reject.jsonl` instead (there is no local results file to sit next to). |
 | `<results>.missing.txt` | one missing `custom_id` per line | `forge verify` | Only created when incomplete. Defaults to `<input>.missing.txt` for object-store results. |

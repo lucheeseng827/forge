@@ -406,6 +406,7 @@ fn ok_result(item: &Item, worker_id: &str) -> forge_core::ItemResult {
         error: None,
         usage: Default::default(),
         worker_id: worker_id.to_string(),
+        zone: None,
         latency_ms: 0,
         attempt: item.attempts,
         completed_at: 0,
@@ -531,4 +532,175 @@ async fn the_fleet_is_reprobed_while_the_run_works_and_a_slow_probe_does_not_hol
         "items must keep finishing while a probe is out"
     );
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The run of 20 items on an engine that does one at a time and takes 100 ms for each, with
+/// a fast one in reserve. How many each has done, and how long it took.
+async fn with_a_reserve(name: &str, due_in: Option<Duration>) -> (usize, usize) {
+    let (own, spare) = (Engine::start(100).await, Engine::start(10).await);
+    let d = dir(name);
+    let items: Vec<Item> = (0..20).map(item).collect();
+    let reserve = WorkerSpec::new("spare", spare.url(), EndpointKind::Chat).concurrency(8);
+    let workers = vec![
+        worker("own", &own, 1),
+        HttpWorker::new(reserve.reserve()).unwrap(),
+    ];
+    let store = JsonlStore::new(d.join("out.jsonl"));
+    let mut run = BatchRun::new(queue_of(&d, &items).await, workers, store).with_config(cfg());
+    if let Some(d) = due_in {
+        run = run.with_deadline(forge_core::now_ms() + d.as_millis() as i64);
+    }
+    let totals = run.run().await.unwrap();
+    assert_clean(&d, &totals, 20);
+    let _ = std::fs::remove_dir_all(&d);
+    (own.served(), spare.served())
+}
+
+/// On its own the first engine needs two seconds. The reserve costs money: it is used if that
+/// is too long, for what is too much, and otherwise not at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reserve_is_given_only_what_the_others_will_not_finish_in_time() {
+    let (enough, tight, none) = tokio::join!(
+        with_a_reserve("reserve-enough", Some(Duration::from_secs(120))),
+        with_a_reserve("reserve-tight", Some(Duration::from_secs(1))),
+        with_a_reserve("reserve-none", None),
+    );
+    assert_eq!(enough, (20, 0));
+    assert_eq!(none, (20, 0));
+    let (own, spare) = tight;
+    assert!(spare >= 5, "too late without it: {tight:?}");
+    assert!(own >= 2, "the first goes on working: {tight:?}");
+}
+
+/// The others are not only slow, they are gone. That is what a reserve is for, too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reserve_takes_over_when_nothing_else_is_up() {
+    let (mut own, spare) = (Engine::start(10).await, Engine::start(10).await);
+    let d = dir("reserve-alone");
+    let items: Vec<Item> = (0..10).map(item).collect();
+    let reserve = WorkerSpec::new("spare", spare.url(), EndpointKind::Chat).reserve();
+    let workers = vec![worker("own", &own, 1), HttpWorker::new(reserve).unwrap()];
+    own.kill().await;
+    let store = JsonlStore::new(d.join("out.jsonl"));
+    // The reserve waits to see how the others do. That is longer than a run waits for a fleet
+    // of which nothing is up, and here something is.
+    let cfg = RunConfig {
+        ready_grace: Duration::from_millis(50),
+        ..cfg()
+    };
+    let totals = BatchRun::new(queue_of(&d, &items).await, workers, store)
+        .with_config(cfg)
+        .with_deadline(forge_core::now_ms() + 2_000)
+        .run()
+        .await
+        .unwrap();
+    assert_clean(&d, &totals, 10);
+    assert_eq!(spare.served(), 10);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Then it may not have what the others may, and nobody else is up: the run has to say so, as
+/// it does when nothing is up at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_deadline_a_reserve_is_nothing_to_wait_for() {
+    for models in [&["m"][..], &[]] {
+        let start = || async {
+            match models {
+                [] => Engine::start(1).await,
+                _ => Engine::serving(models, 1).await,
+            }
+        };
+        let (mut own, spare) = (start().await, start().await);
+        let d = dir(&format!("reserve-unused-{}", models.len()));
+        let reserve = WorkerSpec::new("spare", spare.url(), EndpointKind::Chat).reserve();
+        let workers = vec![worker("own", &own, 1), HttpWorker::new(reserve).unwrap()];
+        own.kill().await;
+        let store = JsonlStore::new(d.join("out.jsonl"));
+        let cfg = RunConfig {
+            ready_grace: Duration::from_millis(200),
+            ..cfg()
+        };
+        let run = BatchRun::new(queue_of(&d, &[item(0)]).await, workers, store).with_config(cfg);
+        let ended = tokio::time::timeout(Duration::from_secs(5), run.run()).await;
+        let e = ended.expect("waits for ever").unwrap_err();
+        assert!(e.to_string().contains("reserve"), "{e}");
+        assert_eq!(spare.served(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// What a reserve worker could take, and finds nothing of, is still there for the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reserve_with_nothing_to_do_leaves_the_work_to_another() {
+    let own = Engine::serving(&["a", "c"], 1500).await;
+    let mut gone = Engine::serving(&["b"], 1).await;
+    let (for_a, for_b) = (
+        Engine::serving(&["a"], 1).await,
+        Engine::serving(&["b"], 1).await,
+    );
+    let d = dir("reserve-two");
+    let reserve = |id: &str, e: &Engine| {
+        let spec = WorkerSpec::new(id, e.url(), EndpointKind::Chat).concurrency(8);
+        HttpWorker::new(spec.reserve()).unwrap()
+    };
+    let workers = vec![
+        worker("own", &own, 1),
+        worker("gone", &gone, 1),
+        reserve("for-a", &for_a),
+        reserve("for-b", &for_b),
+    ];
+    gone.kill().await;
+    let items = ["c", "a", "b"].iter().enumerate().map(|(i, model)| {
+        let mut item = item(i);
+        item.body["model"] = (*model).into();
+        item
+    });
+    let items: Vec<Item> = items.collect();
+    let store = JsonlStore::new(d.join("out.jsonl"));
+    let run = BatchRun::new(queue_of(&d, &items).await, workers, store).with_config(cfg());
+    // Late already, so the reserve may have whatever is left.
+    let run = run.with_deadline(forge_core::now_ms() - 1);
+    let began = Instant::now();
+    let work = async {
+        run.run().await.unwrap();
+    };
+    let served = async {
+        until("the reserve to do `b`", || for_b.served() == 1).await;
+        began.elapsed()
+    };
+    let (_, took) = tokio::join!(work, served);
+    assert!(
+        took < Duration::from_millis(1000),
+        "waited for `c`: {took:?}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Two runs share an engine that does one request at a time, and one of them has nearly all
+/// of it. An item of the other waits for its turn for longer than its lease lasts. It is
+/// still that run's: given out again, it would be answered twice, and paid for twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_item_that_waits_for_its_turn_keeps_its_lease() {
+    let e = Engine::start(50).await;
+    let (d1, d2) = (dir("turn-1"), dir("turn-2"));
+    let items: Vec<Item> = (0..40).map(item).collect();
+    let endpoint = worker("w0", &e, 1);
+    let run = |d: std::path::PathBuf, n: usize, weight: u32| {
+        let (endpoint, items) = (endpoint.sibling_with(weight).unwrap(), &items[..n]);
+        async move {
+            let store = JsonlStore::new(d.join("out.jsonl"));
+            let run = BatchRun::new(queue_of(&d, items).await, vec![endpoint], store);
+            let short = Duration::from_millis(300);
+            let cfg = RunConfig {
+                lease_for: short,
+                lease_max: short,
+                ..cfg()
+            };
+            let totals = run.with_config(cfg).run().await.unwrap();
+            assert_clean(&d, &totals, n);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    };
+    tokio::join!(run(d1, 40, 100), run(d2, 5, 1));
+    assert_eq!(e.state.requests.load(Ordering::SeqCst), 45);
 }

@@ -41,7 +41,30 @@ pub struct WorkerReport {
     pub queue_depth: Option<u32>,
     /// Requests a run would start with in flight here.
     pub window: usize,
+    /// What its entry says of it. `null` where it says nothing.
+    pub zone: Option<String>,
+    pub reserve: bool,
+    pub daily_requests: Option<u64>,
+    pub daily_tokens: Option<u64>,
     pub warnings: Vec<String>,
+}
+
+impl WorkerReport {
+    /// The options of its entry, in words.
+    fn options(&self) -> String {
+        let a_day = |most: Option<u64>, what| most.map(|n| format!("{n} {what} a day"));
+        let options = [
+            self.zone.as_ref().map(|z| format!("zone {z}")),
+            self.reserve.then(|| "reserve".into()),
+            a_day(self.daily_requests, "requests"),
+            a_day(self.daily_tokens, "tokens"),
+        ];
+        let options: Vec<String> = options.into_iter().flatten().collect();
+        match options.is_empty() {
+            true => String::new(),
+            false => format!(" ({})", options.join(", ")),
+        }
+    }
 }
 
 /// Ask every endpoint at once, so that a few dead ones cost one timeout and not several.
@@ -114,6 +137,10 @@ fn describe(spec: &WorkerSpec, window: usize, found: Inspection) -> WorkerReport
         models: found.models.ok(),
         queue_depth: found.queue_depth,
         window,
+        zone: spec.zone.clone(),
+        reserve: spec.reserve,
+        daily_requests: spec.daily_requests,
+        daily_tokens: spec.daily_tokens,
         warnings,
     }
 }
@@ -132,7 +159,8 @@ fn fleet_warnings(workers: &[WorkerReport]) -> Vec<String> {
         }
     }
 
-    // Any item can be leased to any worker, and nothing rewrites its `model`.
+    // Meant, for a fleet of different models. Not when it is one model under several names:
+    // most of the fleet is then given nothing.
     let lists: Vec<(&str, BTreeSet<&str>)> = workers
         .iter()
         .filter(|w| w.usable)
@@ -151,8 +179,8 @@ fn fleet_warnings(workers: &[WorkerReport]) -> Vec<String> {
         if shared.is_empty() {
             let who: Vec<&str> = lists.iter().map(|(id, _)| *id).collect();
             out.push(format!(
-                "no model is served by all of {}. An item can go to any of them, and fails \
-                 where its model is not served",
+                "no model is served by all of {}: each is given only the items that name a \
+                 model it lists",
                 who.join(", ")
             ));
         }
@@ -196,7 +224,7 @@ impl FleetReport {
         for (i, line) in crate::table(&rows, |_| false).iter().enumerate() {
             let _ = writeln!(s, "{line}");
             if let Some(w) = i.checked_sub(1).map(|i| &self.workers[i]) {
-                let _ = writeln!(s, "    {}", w.url);
+                let _ = writeln!(s, "    {}{}", w.url, w.options());
                 for note in w.problem.iter().chain(&w.warnings) {
                     let _ = writeln!(s, "    ! {note}");
                 }

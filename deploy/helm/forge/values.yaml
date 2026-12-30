@@ -8,7 +8,7 @@ image:
   # v0.3.0 or later reads the API key from FORGE_API_KEY. An older tag, or one the
   # chart cannot read as a version, also gets it as `--api-key`: see
   # serveBatch.apiKeyArg.
-  tag: "v0.4.1"
+  tag: "v0.5.0"
   pullPolicy: IfNotPresent
 
 # ── serve-batch: the long-running OpenAI Batch REST front door ────────────────
@@ -36,6 +36,11 @@ serveBatch:
   # built from v0.3.0 or later. `always`: pass it regardless.
   apiKeyArg: auto
   extraArgs: []              # appended verbatim, e.g. ["--require", "json"]
+  # Environment variables, as in a container spec. For what is secret, such as the URL of
+  # a chat webhook that is told of each finished batch (forge >= 0.5.0):
+  #   - name: FORGE_ON_COMPLETE
+  #     valueFrom: { secretKeyRef: { name: forge-hook, key: url } }
+  extraEnv: []
 
 persistence:
   enabled: true

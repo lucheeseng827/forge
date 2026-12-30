@@ -32,6 +32,9 @@ pub struct EngineState {
     pub waiting: AtomicUsize,
     slots: OnceLock<Semaphore>,
     pub peak: AtomicUsize,
+    /// The models it serves, vLLM's way: listed at `/v1/models`, any other name a 404.
+    /// Unset, it lists nothing and takes every name.
+    pub models: OnceLock<Vec<&'static str>>,
     /// `/health` answers 503 while set.
     pub sick: AtomicBool,
     /// Completions answer 500 while set (an engine whose core died behind a live API).
@@ -52,11 +55,19 @@ pub struct Engine {
     reserved: Option<TcpSocket>,
 }
 
-fn reserve(addr: SocketAddr) -> TcpSocket {
-    let socket = TcpSocket::new_v4().unwrap();
-    socket.set_reuseaddr(true).unwrap();
-    socket.bind(addr).unwrap();
-    socket
+/// Tried for a while: a process that another test is starting has a copy of every socket for
+/// a moment, the one that was just closed included.
+async fn reserve(addr: SocketAddr) -> TcpSocket {
+    let began = std::time::Instant::now();
+    loop {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_reuseaddr(true).unwrap();
+        match socket.bind(addr) {
+            Ok(()) => return socket,
+            Err(e) if began.elapsed() > Duration::from_secs(5) => panic!("{addr}: {e}"),
+            Err(_) => tokio::time::sleep(Duration::from_millis(2)).await,
+        }
+    }
 }
 
 impl Engine {
@@ -82,6 +93,12 @@ impl Engine {
         engine
     }
 
+    pub async fn serving(models: &[&'static str], delay_ms: u64) -> Self {
+        let engine = Self::start(delay_ms).await;
+        engine.state.models.set(models.to_vec()).unwrap();
+        engine
+    }
+
     pub fn url(&self) -> String {
         format!("http://{}", self.addr)
     }
@@ -99,7 +116,7 @@ impl Engine {
         if let Some(t) = self.task.take() {
             t.abort();
             let _ = t.await; // the JoinSet inside is dropped here, closing the sockets
-            self.reserved = Some(reserve(self.addr));
+            self.reserved = Some(reserve(self.addr).await);
         }
         self.state.inflight.store(0, Ordering::SeqCst);
     }
@@ -177,8 +194,20 @@ async fn serve(mut sock: TcpStream, st: Arc<EngineState>) {
                 "vllm:num_requests_running {running}\nvllm:num_requests_waiting {waiting}\n"
             );
             (200, gauges)
+        } else if let (true, Some(models)) = (head.starts_with("GET /v1/models"), st.models.get()) {
+            let list: Vec<String> = models
+                .iter()
+                .map(|m| format!(r#"{{"id":"{m}","object":"model","owned_by":"vllm"}}"#))
+                .collect();
+            let list = list.join(",");
+            (200, format!(r#"{{"object":"list","data":[{list}]}}"#))
         } else if head.starts_with("GET ") {
             (404, "{}".to_string())
+        } else if st.models.get().is_some_and(|models| {
+            let serves = |m: &&str| body.contains(&format!(r#""model":"{m}""#));
+            !models.iter().any(serves)
+        }) {
+            (404, r#"{"error":{"message":"no such model"}}"#.to_string())
         } else {
             st.requests.fetch_add(1, Ordering::SeqCst);
             let downtime = st.poison_downtime_ms.load(Ordering::SeqCst);

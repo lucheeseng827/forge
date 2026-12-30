@@ -746,6 +746,7 @@ mod tests {
                 ..Default::default()
             },
             worker_id: "gpu1".into(),
+            zone: None,
             latency_ms: 5,
             attempt: 1,
             completed_at: 0,

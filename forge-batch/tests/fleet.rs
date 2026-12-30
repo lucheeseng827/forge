@@ -13,22 +13,46 @@ use std::time::{Duration, Instant};
 use engine::Engine;
 use forge_batch::{serve_batch, BatchConfig, BatchServer, HttpFleet};
 use forge_core::{EndpointKind, ResponseCheck, RetryPolicy, RunConfig, WorkerSpec};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 fn serve(name: &str, e: &Engine, concurrency: usize, ready_grace: Duration) -> BatchServer {
+    serve_on(name, &[e], concurrency, ready_grace)
+}
+
+fn serve_on(
+    name: &str,
+    engines: &[&Engine],
+    concurrency: usize,
+    ready_grace: Duration,
+) -> BatchServer {
+    let specs = engines.iter().enumerate().map(|(i, e)| {
+        WorkerSpec::new(format!("w{i}"), e.url(), EndpointKind::Chat).concurrency(concurrency)
+    });
+    let cfg = config(&dir(name), specs.collect(), ready_grace);
+    serve_batch(cfg).unwrap()
+}
+
+fn dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("forge-batchfleet-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn config(
+    dir: &std::path::Path,
+    specs: Vec<WorkerSpec>,
+    ready_grace: Duration,
+) -> BatchConfig<HttpFleet> {
     let retry = RetryPolicy {
         max_attempts: 5,
         base: Duration::from_millis(1),
         cap: Duration::from_millis(5),
     };
-    let spec = WorkerSpec::new("w0", e.url(), EndpointKind::Chat).concurrency(concurrency);
-    serve_batch(BatchConfig {
+    BatchConfig {
         bind: "127.0.0.1:0".into(),
-        data_dir: dir,
+        data_dir: dir.to_path_buf(),
         api_key: None,
-        fleet: HttpFleet::new(vec![spec], retry, ResponseCheck::Any).unwrap(),
+        fleet: HttpFleet::new(specs, retry, ResponseCheck::Any).unwrap(),
         run_config: RunConfig {
             poll_interval: Duration::from_millis(10),
             probe_every: Duration::from_millis(50),
@@ -37,18 +61,31 @@ fn serve(name: &str, e: &Engine, concurrency: usize, ready_grace: Duration) -> B
             ..RunConfig::default()
         },
         threads: 2,
-    })
-    .unwrap()
+        finished: None,
+        enforce_completion_window: false,
+        zones: Vec::new(),
+        retention: None,
+    }
 }
 
 async fn submit(server: &BatchServer, n: usize) -> String {
+    submit_naming(server, "m", n).await
+}
+
+async fn submit_naming(server: &BatchServer, model: &str, n: usize) -> String {
+    let batch = submit_with(server, model, n, Value::Null).await;
+    batch["id"].as_str().unwrap().to_string()
+}
+
+/// What the server says to a batch with this `metadata`.
+async fn submit_with(server: &BatchServer, model: &str, n: usize, metadata: Value) -> Value {
     let http = reqwest::Client::new();
     let base = server.base_url();
     let body = (0..n)
         .map(|i| {
             serde_json::json!({
                 "custom_id": format!("req-{i}"), "method": "POST",
-                "url": "/v1/chat/completions", "body": {"model": "m", "messages": []}
+                "url": "/v1/chat/completions", "body": {"model": model, "messages": []}
             })
             .to_string()
         })
@@ -63,19 +100,17 @@ async fn submit(server: &BatchServer, n: usize) -> String {
         .json()
         .await
         .unwrap();
-    let batch: Value = http
-        .post(format!("{base}/v1/batches"))
+    http.post(format!("{base}/v1/batches"))
         .json(&serde_json::json!({
             "input_file_id": file["id"], "endpoint": "/v1/chat/completions",
-            "completion_window": "24h",
+            "completion_window": "24h", "metadata": metadata,
         }))
         .send()
         .await
         .unwrap()
         .json()
         .await
-        .unwrap();
-    batch["id"].as_str().unwrap().to_string()
+        .unwrap()
 }
 
 async fn get(server: &BatchServer, id: &str) -> Value {
@@ -204,6 +239,28 @@ async fn a_fleet_that_was_never_there_still_fails_the_batch() {
     server.shutdown();
 }
 
+/// …and neither is a batch for the one GPU that is down, in a fleet that works. It may name
+/// nothing else, and so have nothing finished to show for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_whose_only_worker_is_down_waits_for_it() {
+    let up = Engine::serving(&["a"], 1).await;
+    let mut down = Engine::serving(&["b"], 1).await;
+    down.kill().await;
+    let server = serve_on("onedown", &[&up, &down], 4, Duration::from_millis(100));
+    let id = submit_naming(&server, "b", 5).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let b = get(&server, &id).await;
+    assert_eq!(b["status"], "in_progress", "{b}");
+    assert_all_done(
+        &finished(&server, &submit_naming(&server, "a", 5).await).await,
+        5,
+    );
+    down.revive().await;
+    assert_all_done(&finished(&server, &id).await, 5);
+    assert_eq!((up.served(), down.served()), (5, 5));
+    server.shutdown();
+}
+
 /// The wait for a fleet to come back must not outlive the client's interest in it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_batch_waiting_out_an_outage_can_still_be_cancelled() {
@@ -250,4 +307,162 @@ async fn polling_without_pause_neither_breaks_a_batch_nor_sees_it_half_finished(
         assert_all_done(&last, 4);
     }
     server.shutdown();
+}
+
+async fn until(what: &str, f: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !f() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A long batch has the engine to itself, until one that is urgent comes. That one is not
+/// asked to wait for the other's end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_urgent_batch_goes_ahead_of_one_that_is_running() {
+    let e = Engine::start(20).await;
+    let server = serve("priority", &e, 2, Duration::from_secs(5));
+    let with = |priority: &str| json!({ "forge_priority": priority });
+    let long = submit_with(&server, "m", 400, with("low")).await;
+    let long = long["id"].as_str().unwrap();
+    let done = |b: &Value| b["request_counts"]["completed"].as_u64().unwrap();
+    until("the long one to run", || e.served() >= 10).await;
+    let urgent = submit_with(&server, "m", 100, with("high")).await;
+    let before = done(&get(&server, long).await);
+    let urgent = finished(&server, urgent["id"].as_str().unwrap()).await;
+    let meanwhile = done(&get(&server, long).await) - before;
+    assert_all_done(&urgent, 100);
+    // Half, if they had the same share.
+    assert!(meanwhile <= 30, "{meanwhile} of the other, meanwhile");
+    assert_all_done(&finished(&server, long).await, 400);
+    server.shutdown();
+}
+
+fn in_zone(id: &str, e: &Engine, zone: Option<&str>) -> WorkerSpec {
+    let mut spec = WorkerSpec::new(id, e.url(), EndpointKind::Chat).concurrency(2);
+    spec.zone = zone.map(str::to_string);
+    spec
+}
+
+/// A batch that has to stay in a place stays there: when it is slow there, and when nothing
+/// there works, and there are idle workers elsewhere all the while.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_does_not_leave_its_zone() {
+    let mut eu = Engine::start(20).await;
+    let (us, unsaid) = (Engine::start(0).await, Engine::start(0).await);
+    let fleet = || {
+        vec![
+            in_zone("us1", &us, Some("us")),
+            in_zone("eu1", &eu, Some("eu")),
+            in_zone("w2", &unsaid, None),
+        ]
+    };
+    let dir = dir("zone");
+    let server = serve_batch(config(&dir, fleet(), Duration::from_millis(200))).unwrap();
+    let elsewhere = |us: &Engine, unsaid: &Engine| us.served() + unsaid.served();
+
+    let batch = submit_with(&server, "m", 60, json!({"forge_zone": "eu"})).await;
+    let id = batch["id"].as_str().unwrap().to_string();
+    until("the batch to run", || eu.served() >= 5).await;
+    eu.kill().await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(get(&server, &id).await["status"], "in_progress");
+    assert_eq!(elsewhere(&us, &unsaid), 0);
+
+    // Not when the server comes back without a worker there, either.
+    server.shutdown();
+    let without = vec![
+        in_zone("us1", &us, Some("us")),
+        in_zone("w2", &unsaid, None),
+    ];
+    let server = serve_batch(config(&dir, without, Duration::from_millis(200))).unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(get(&server, &id).await["status"], "in_progress");
+    assert_eq!(elsewhere(&us, &unsaid), 0);
+    server.shutdown();
+
+    eu.revive().await;
+    let fleet = vec![
+        in_zone("us1", &us, Some("us")),
+        in_zone("eu1", &eu, Some("eu")),
+    ];
+    let server = serve_batch(config(&dir, fleet, Duration::from_secs(5))).unwrap();
+    let batch = finished(&server, &id).await;
+    assert_all_done(&batch, 60);
+    assert_eq!(elsewhere(&us, &unsaid), 0);
+    let file = batch["output_file_id"].as_str().unwrap();
+    let url = format!("{}/v1/files/{file}/content", server.base_url());
+    let output = reqwest::get(url).await.unwrap().text().await.unwrap();
+    for line in output.lines() {
+        let line: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(line["forge"], json!({"worker": "eu1", "zone": "eu"}));
+    }
+    server.shutdown();
+}
+
+/// The operator can say where the batches go that do not say it themselves, and that holds
+/// for one that was already there. A zone without a worker is refused with the ones that have
+/// some: at the start for the operator, and with a 400 for a client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_that_names_no_zone_goes_where_the_server_says() {
+    let (eu, us) = (Engine::start(5).await, Engine::start(200).await);
+    let fleet = || {
+        vec![
+            in_zone("eu1", &eu, Some("eu")),
+            in_zone("us1", &us, Some("us")),
+        ]
+    };
+    let dir = dir("zone-default");
+    let grace = Duration::from_secs(5);
+    let mut elsewhere = config(&dir, fleet(), grace);
+    elsewhere.zones = vec!["uk".into()];
+    let Err(why) = serve_batch(elsewhere) else {
+        panic!("started for a zone it has no worker in");
+    };
+    assert!(why.to_string().contains("eu, us"), "{why}");
+
+    let mut first = config(&dir, vec![in_zone("us1", &us, Some("us"))], grace);
+    // What it has in flight when it stops is given out again once the lease is over.
+    first.run_config.lease_for = Duration::from_secs(1);
+    first.run_config.lease_max = Duration::from_secs(1);
+    let server = serve_batch(first).unwrap();
+    let early = submit(&server, 20).await;
+    until("the batch to run", || us.peak() > 0).await;
+    server.shutdown();
+    let before = us.state.requests.load(Ordering::SeqCst);
+
+    let mut cfg = config(&dir, fleet(), grace);
+    cfg.zones = vec!["eu".into()];
+    let server = serve_batch(cfg).unwrap();
+    let plain = submit(&server, 20).await;
+    for id in [&early, &plain] {
+        assert_all_done(&finished(&server, id).await, 20);
+    }
+    assert_eq!(us.state.requests.load(Ordering::SeqCst), before);
+
+    let there = submit_with(&server, "m", 2, json!({"forge_zone": "us"})).await;
+    assert_all_done(&finished(&server, there["id"].as_str().unwrap()).await, 2);
+    assert_eq!(us.state.requests.load(Ordering::SeqCst), before + 2);
+    let refused = submit_with(&server, "m", 2, json!({"forge_zone": "eu,uk"})).await;
+    let why = refused["error"]["message"].as_str().unwrap();
+    assert!(why.contains("\"uk\"") && why.contains("eu, us"), "{why}");
+    server.shutdown();
+}
+
+/// The endpoint is fine, so the batch is no sign of a wrong `--workers`: it is for tomorrow.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_that_comes_when_the_days_budget_is_spent_waits_for_the_next_day() {
+    let e = Engine::start(1).await;
+    let mut spec = WorkerSpec::new("w0", e.url(), EndpointKind::Chat).concurrency(4);
+    spec.daily_requests = Some(3);
+    let grace = Duration::from_millis(100);
+    let server = serve_batch(config(&dir("spent"), vec![spec], grace)).unwrap();
+    assert_all_done(&finished(&server, &submit(&server, 3).await).await, 3);
+
+    let id = submit(&server, 2).await;
+    tokio::time::sleep(grace * 6).await;
+    let b = get(&server, &id).await;
+    assert_eq!(b["status"], "in_progress", "{b}");
+    assert_eq!(b["request_counts"]["completed"], 0, "{b}");
 }

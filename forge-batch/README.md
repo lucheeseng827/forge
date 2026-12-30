@@ -36,7 +36,7 @@ independent items.
 | method | path | purpose | auth |
 |---|---|---|---|
 | `GET`  | `/v1/health` | liveness + build identity + uptime | none |
-| `POST` | `/v1/files` | upload a batch input JSONL → File object | bearer |
+| `POST` | `/v1/files` | upload a batch input JSONL, in a form as the SDKs do or as the raw body → File object | bearer |
 | `GET`  | `/v1/files` | list File objects (`?purpose=`), newest first, paged (`?after=`, `?limit=`, `has_more`) | bearer |
 | `GET`  | `/v1/files/{id}` | retrieve a File object | bearer |
 | `GET`  | `/v1/files/{id}/content` | stream file bytes (outputs reshaped) | bearer |

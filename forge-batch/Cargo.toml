@@ -26,6 +26,8 @@ rand = { workspace = true }
 # use (forge-agent's tiny_http) — no async web framework enters the tree. One HTTP
 # stack across the whole system.
 tiny_http = "0.12"
+# Finds the end of an uploaded file. Already in the tree: serde_json uses it.
+memchr = "2"
 
 [dev-dependencies]
 # Drive the batch server over a real ephemeral socket in the integration test — the

@@ -65,6 +65,7 @@ impl Worker for TimedWorker {
                 ..Default::default()
             },
             worker_id: self.spec.worker_id.clone(),
+            zone: None,
             latency_ms: self.delay.as_millis() as u64,
             attempt: item.attempts,
             completed_at: 0,

@@ -447,14 +447,18 @@ async fn append_line(handle: &mut Option<File>, path: &Path, line: &str) -> Resu
             .append(true)
             .open(path)
             .await?;
+        // A run can be dropped wherever it waits, and by default tokio waits every 2 MiB.
+        f.set_max_buf_size(usize::MAX);
         if torn {
             f.write_all(b"\n").await?;
         }
         *handle = Some(f);
     }
     let f = handle.as_mut().unwrap();
-    f.write_all(line.as_bytes()).await?;
-    f.write_all(b"\n").await?;
+    // The line and its end in one write, for the same reason: a run that is dropped here has
+    // written all of it or nothing. The kernel can still take it in parts, so whoever reads
+    // while it is written has to leave a last line without an end alone.
+    f.write_all(format!("{line}\n").as_bytes()).await?;
     f.flush().await?;
     Ok(())
 }
@@ -684,6 +688,43 @@ mod tests {
         d
     }
 
+    /// A run can be dropped wherever it waits, as one that is cancelled is. The file then has
+    /// the whole line or nothing, also if tokio would not write a line that long in one go.
+    #[test]
+    fn a_run_that_is_dropped_leaves_no_half_line() {
+        let dir = pdir("dropped");
+        let line = "x".repeat(5 << 20);
+        let mut lengths = Vec::new();
+        for waits in 1..=8 {
+            let path = dir.join(format!("{waits}.jsonl"));
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let mut left = waits;
+            rt.block_on(async {
+                let mut file = None;
+                let mut append = std::pin::pin!(append_line(&mut file, &path, &line));
+                std::future::poll_fn(|cx| {
+                    if left == 0 {
+                        return std::task::Poll::Ready(());
+                    }
+                    left -= 1;
+                    std::future::Future::poll(append.as_mut(), cx).map(|r| r.unwrap())
+                })
+                .await
+            });
+            drop(rt); // waits for the write that is under way
+            lengths.push(std::fs::metadata(&path).map_or(0, |m| m.len() as usize));
+        }
+        let whole = line.len() + 1;
+        assert!(
+            lengths.iter().all(|n| [0, whole].contains(n)),
+            "{lengths:?}"
+        );
+        assert_eq!((lengths[0], lengths[7]), (0, whole), "{lengths:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn failed_result(id: &str, msg: &str) -> ItemResult {
         ItemResult {
             custom_id: id.into(),
@@ -694,6 +735,7 @@ mod tests {
             }),
             usage: TokenUsage::default(),
             worker_id: "w0".into(),
+            zone: None,
             latency_ms: 1,
             attempt: 3,
             completed_at: 0,
@@ -897,6 +939,7 @@ mod tests {
                 ..Default::default()
             },
             worker_id: "w0".into(),
+            zone: None,
             latency_ms: 5,
             attempt: 1,
             completed_at: 0,

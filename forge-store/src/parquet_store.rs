@@ -497,6 +497,7 @@ mod tests {
                 ..Default::default()
             },
             worker_id: "gpu1".into(),
+            zone: None,
             latency_ms: 5,
             attempt: 1,
             completed_at: 42,
@@ -649,6 +650,7 @@ mod tests {
             error: None,
             usage: TokenUsage::default(),
             worker_id: "w0".into(),
+            zone: None,
             latency_ms: 1,
             attempt: 1,
             completed_at: 0,

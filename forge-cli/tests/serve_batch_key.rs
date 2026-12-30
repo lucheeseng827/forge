@@ -127,13 +127,16 @@ fn a_blank_key_is_refused_instead_of_serving_an_open_api() {
 }
 
 #[test]
-fn help_never_prints_the_key() {
+fn help_never_prints_a_secret() {
     let out = forge()
         .env("FORGE_API_KEY", "sk-do-not-print")
+        .env("FORGE_ON_COMPLETE", "https://chat.example/do-not-print")
         .args(["serve-batch", "--help"])
         .output()
         .unwrap();
     let help = String::from_utf8_lossy(&out.stdout);
-    assert!(help.contains("FORGE_API_KEY"), "the env var is documented");
-    assert!(!help.contains("sk-do-not-print"), "{help}");
+    for documented in ["FORGE_API_KEY", "FORGE_ON_COMPLETE"] {
+        assert!(help.contains(documented), "{documented}: {help}");
+    }
+    assert!(!help.contains("do-not-print"), "{help}");
 }

@@ -6,6 +6,109 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-29
+
+A hosted endpoint can now sit in your fleet without anybody watching where the data goes or
+what it costs. Urgent work goes first on your own GPUs, and stays inside your borders. The
+cloud is used only when the deadline needs it, and only up to a budget. The data is deleted
+when you say.
+
+**Upgrading:** replace the binary, image or chart. Checkpoints and `serve-batch` data from
+0.4.x carry on where they were. Look through **Breaking** first if your engines give one
+model different names, or if a pipeline acts on exit code `2`. Older versions do not know
+zones, so finish work that is pinned to one before you go back.
+
+### Breaking
+
+- **An item goes only to a worker that serves the `model` it names.** If your engines run one
+  model under different names, not all of them are used any more when the items name only some
+  of those names. SGLang and llama.cpp answer to any name, so such a fleet worked before.
+  Start them with the same `--served-model-name`; `forge fleet` tells you if you need to.
+- **A command line that `forge` cannot read exits with `3`** (usage), as documented. It was
+  `2`, which means "work remains, run `forge resume`", so a pipeline could answer a
+  misspelled flag by trying again and again. Change it if yours treats `2` as a usage error.
+- **`;` in a `--workers` entry begins its options.** If a URL has one, write it as `%3B`.
+- **Refusals of `serve-batch` are JSON**, in OpenAI's shape. Take `error.message` if you read
+  their text. `metadata` that breaks OpenAI's limits (16 pairs of strings, 64 and 512
+  characters) is refused, and so is a key that begins with `forge_` and that forge does not
+  know.
+- **`files/` and `batches/` in the data dir are closed to other users of the machine.** The
+  group keeps its access, so a backup that runs as another user can read them through that.
+  If forge may not close them, it logs a warning and starts.
+- For library users: `WorkerSpec`, `ItemResult`, `OutputLine`, `BatchConfig`, `BatchObject`
+  and `CreateBatchRequest` have new fields, listed under **Changed**. Code that names every
+  field has to name those too.
+
+### Added
+
+- **Batches have a priority.** `"metadata": {"forge_priority": "high"}` puts a batch ahead of
+  others on the same GPUs, also of one that is running; `low` puts it behind. `high` gets
+  ten times what `normal` gets, and `normal` ten times what `low` gets, so none stops
+  altogether. Works from an unmodified OpenAI SDK.
+  See [Batch REST API](./docs/API.md#4-batch-rest-api-openai-compatible).
+- **Zones: work that must stay in a place.** Write where a worker is
+  (`--workers 'http://gpu1:8000;zone=eu'`), and `--zone eu` or `"forge_zone": "eu"` in a
+  batch's `metadata` keeps the work there, also when everything there is down. A bare
+  `resume` keeps to it. Each result says which zone it came from.
+- **A reserve, for a paid endpoint behind your own GPUs.** A worker with `;reserve` gets only
+  what the others will not finish in time: by `run --finish-within 8h`, or in `serve-batch` by the
+  batch's `completion_window`. Before, a hosted endpoint in the fleet was used from the first
+  item.
+- **Daily budgets for an endpoint**: `;daily-requests=10k`, `;daily-tokens=5M`. When one is
+  spent, the work goes to the other workers or waits for the next day. A restart does not
+  begin the day again.
+  See [Where the work goes](./docs/CONFIG.md#where-the-work-goes-zones-a-reserve-and-daily-budgets)
+  for all three.
+- **`serve-batch --retention 30d`** deletes a batch that long after it ended, with its results
+  and its copy of the prompts, and inputs that no batch needs any more.
+  See [How long serve-batch keeps data](./docs/OPERATIONS.md#how-long-serve-batch-keeps-data).
+- **One fleet can serve different models.** An item is given to a worker that serves the
+  `model` it names, as listed at `/v1/models`. Before, any item could go to any worker:
+  in a fleet of two vLLM engines with a model each, half of a mixed file came back as 404
+  and was dead-lettered. Items whose only worker is down wait for it, and `forge status`
+  names what they wait for (`waiting_models`). Applies to `run`, `resume` and
+  `serve-batch`. A name that no worker lists is handled as before.
+  See [Different models in one fleet](./docs/CONFIG.md#different-models-in-one-fleet).
+- **`serve-batch --on-complete <URL or program>`** tells you when a batch ends: completed,
+  failed or cancelled. It gets the batch as `GET /v1/batches/{id}` returns it. `run` and
+  `resume` had this already; a batch submitted over the API ended in silence. A URL that is
+  a secret can come from `FORGE_ON_COMPLETE` instead, and the Helm chart has a new
+  `serveBatch.extraEnv` to take it from a Secret.
+  See [Unattended runs](./docs/OPERATIONS.md#unattended-runs--completion-and-stall-hooks).
+- **`serve-batch --enforce-completion-window`** ends a batch as `expired` when its
+  `completion_window` has passed, as OpenAI does. It keeps the results it has, and each
+  request it did not finish is in the error file as `batch_expired`. Without the flag a late
+  batch goes on running, as before.
+- **Batches keep their `metadata`.** It was ignored. It comes back with the batch, also to
+  `--on-complete`, so you can tell which job has ended.
+
+### Fixed
+
+- **`files.create` of the OpenAI SDKs uploads the file, not the form around it.**
+  `POST /v1/files` stored the whole request. Batches ran, but the file had the wrong size,
+  was always called `batch.jsonl`, did not download as it was, and logged a false
+  `rejected input line` for each line of the wrapper. `curl -F` works too, and a plain body
+  is taken as before. A form that is cut short is now refused.
+- **The OpenAI SDKs show why `serve-batch` refused a request.** They printed only
+  `Error code: 400`, because the reason was plain text.
+- **An item is no longer sent twice because it waited too long for its turn.** Its lease ran
+  while it was waiting for a free slot, so with several batches on a slow engine it could be
+  given out again, answered twice and paid for twice.
+- **Batches on one engine get equal parts of its time.** A batch of long requests used to get
+  most of it.
+
+### Changed
+
+- **The logs name only the host of an `--on-complete` or `--on-stall` URL.** They had all of
+  it, and in a chat webhook the path is the secret.
+- For library users: `Queue` gains `models`, `lease_models`, `record_waiting` and `renew`,
+  `Worker` gains `models`, `submit_telling` and `why_not_ready`, and `WorkerFleet` gains
+  `build_with`, all with defaults. `WorkerSpec` gains `zone`, `reserve`, `daily_requests` and
+  `daily_tokens`. `ItemResult` gains `zone`, and `OutputLine` gains `forge`. `BatchConfig`
+  gains `finished`, `enforce_completion_window`, `zones` and `retention`; `None`, `false` and
+  empty are the old behaviour. `BatchObject` gains `expired_at` and `metadata`, and
+  `CreateBatchRequest` gains `metadata`.
+
 ## [0.4.1] — 2026-12-27
 
 ### Security
@@ -802,7 +905,8 @@ interruptions, and prove completeness — as a single static binary.
   OpenAI SDK code runs its batch flow against your own endpoints, with real
   per-item progress and mid-run partial results.
 
-[Unreleased]: https://github.com/lucheeseng827/forge/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/lucheeseng827/forge/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/lucheeseng827/forge/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/lucheeseng827/forge/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/lucheeseng827/forge/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/lucheeseng827/forge/compare/v0.2.1...v0.3.0

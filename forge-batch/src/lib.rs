@@ -21,7 +21,7 @@
 //! | method | path | purpose | auth |
 //! |---|---|---|---|
 //! | `GET`  | `/v1/health` | liveness + batch count | none |
-//! | `POST` | `/v1/files` | upload a batch input JSONL → File object | bearer |
+//! | `POST` | `/v1/files` | upload a batch input JSONL, in a form as the SDKs do or as the raw body → File object | bearer |
 //! | `GET`  | `/v1/files` | list File objects (`?purpose=` filter), newest first | bearer |
 //! | `GET`  | `/v1/files/{id}` | retrieve a File object | bearer |
 //! | `DELETE` | `/v1/files/{id}` | delete a file's record and bytes (409 while it is an in-progress batch's input) | bearer |
@@ -40,10 +40,11 @@
 //! Each batch persists a small `batch.json` under `<data-dir>/batches/<id>/`, and the
 //! file registry persists `<data-dir>/files.json`. On startup both are re-loaded, so
 //! existing batches re-list and finished results are still fetchable. What does **not**
-//! survive: the in-flight run *task* — a batch that was `in_progress` when the process
-//! died is not auto-resumed (its `ckpt.db` is intact, so `forge resume` could continue
-//! it). A GET on such a batch reads its live queue counts; if it turns out already
-//! drained, it is finalized to `completed` on read.
+//! survive: the in-flight requests. A batch that was `in_progress` when the process ended is
+//! run again from its `ckpt.db`, without the items that have a result.
+//!
+//! With a [`retention`](BatchConfig::retention), a batch is deleted that long after it
+//! ended, and so is an input that no batch needs any more.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Read, Seek, Write};
@@ -54,17 +55,26 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use forge_core::{now_ms, BatchRun, ForgeError, Queue, QueueCounts, RunConfig, Worker};
+use forge_core::{
+    in_zones, now_ms, window_secs, BatchRun, ForgeError, ItemError, ItemResult, Queue, QueueCounts,
+    ResultStore, RunConfig, TerminalReader, TerminalRecord, TokenUsage, Worker, WorkerSpec,
+};
 use forge_queue::SqliteQueue;
-use forge_store::JsonlStore;
-use forge_worker::HttpWorker;
+use forge_store::{JsonlStore, JsonlTerminalReader};
+use forge_worker::{HttpWorker, Ledger};
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::UnboundedSender;
 
+mod form;
 pub mod openai;
+mod retention;
+mod terms;
 pub use openai::{
     BatchObject, CreateBatchRequest, FileDeleted, FileObject, ListEnvelope, OutputLine, Projection,
     RequestCounts,
 };
+use retention::{private_dir, Retention};
+use terms::Terms;
 
 // Lifecycle status strings (the OpenAI Batch `status` values we use).
 const S_IN_PROGRESS: &str = "in_progress";
@@ -72,6 +82,12 @@ const S_COMPLETED: &str = "completed";
 const S_CANCELLING: &str = "cancelling";
 const S_CANCELLED: &str = "cancelled";
 const S_FAILED: &str = "failed";
+const S_EXPIRED: &str = "expired";
+
+/// What OpenAI writes in the error file for an item of a batch that ran out of time.
+const EXPIRED_CODE: &str = "batch_expired";
+const EXPIRED_MESSAGE: &str =
+    "This request could not be executed before the completion window expired.";
 
 /// A short random lowercase-hex string (e.g. for `file-<hex>` / `batch-<hex>` ids).
 pub(crate) fn rand_hex(bytes: usize) -> String {
@@ -128,6 +144,13 @@ pub trait WorkerFleet: Send + Sync + 'static {
     /// Build the fleet for one batch. Returns `Err` if a worker can't be constructed
     /// (e.g. a malformed base URL).
     fn build(&self) -> Result<Vec<Self::W>, ForgeError>;
+
+    /// [`build`](Self::build), for a batch that has `weight` shares of each endpoint while
+    /// other batches want it too. A fleet that does not tell batches apart ignores it.
+    fn build_with(&self, weight: u32) -> Result<Vec<Self::W>, ForgeError> {
+        let _ = weight;
+        self.build()
+    }
 }
 
 /// The production fleet: real [`HttpWorker`]s over BYO OpenAI-compatible endpoints,
@@ -158,13 +181,26 @@ impl HttpFleet {
             .collect::<Result<_, _>>()?;
         Ok(Self { endpoints })
     }
+
+    /// Keep what the daily budgets of the endpoints have spent in `ledger`. Without one a
+    /// restart begins the day again.
+    pub fn with_ledger(mut self, ledger: &Arc<Ledger>) -> Self {
+        let keep = |w: HttpWorker| w.with_ledger(Arc::clone(ledger));
+        self.endpoints = self.endpoints.into_iter().map(keep).collect();
+        self
+    }
 }
 
 impl WorkerFleet for HttpFleet {
     type W = HttpWorker;
 
     fn build(&self) -> Result<Vec<HttpWorker>, ForgeError> {
-        self.endpoints.iter().map(HttpWorker::sibling).collect()
+        self.build_with(1)
+    }
+
+    fn build_with(&self, weight: u32) -> Result<Vec<HttpWorker>, ForgeError> {
+        let handle = |w: &HttpWorker| w.sibling_with(weight);
+        self.endpoints.iter().map(handle).collect()
     }
 }
 
@@ -186,6 +222,19 @@ pub struct BatchConfig<F: WorkerFleet> {
     pub run_config: RunConfig,
     /// Number of accept threads sharing the listener.
     pub threads: usize,
+    /// Sent each batch once it has ended (`completed`, `failed`, `expired` or `cancelled`),
+    /// as `GET /v1/batches/{id}` then shows it. The channel closes when the server has shut
+    /// down and the last of them has been sent.
+    pub finished: Option<UnboundedSender<BatchObject>>,
+    /// End a batch as `expired` once its `completion_window` has passed, with the results it
+    /// has. Goes for batches that were created before this was set, too.
+    pub enforce_completion_window: bool,
+    /// Where a batch may run that does not say so itself; empty for anywhere. Goes for
+    /// batches that were created before this was set, too.
+    pub zones: Vec<String>,
+    /// How long a batch is kept once it has ended, and an input that no batch needs. `None`
+    /// keeps everything until it is deleted.
+    pub retention: Option<Duration>,
 }
 
 /// A running batch server. Call [`shutdown`](BatchServer::shutdown) to stop + join both
@@ -240,8 +289,8 @@ impl BatchServer {
 /// the fan-out task) via the current runtime handle, exactly like `serve_coordinator`
 /// / `serve_intake`.
 pub fn serve_batch<F: WorkerFleet>(cfg: BatchConfig<F>) -> Result<BatchServer, ForgeError> {
+    let retention = cfg.retention.map(Retention::new);
     let state = Arc::new(ServerState::bootstrap(cfg)?);
-    resume_in_flight(&state);
 
     let server = Arc::new(
         tiny_http::Server::http(&state.bind).map_err(|e| ForgeError::Config(e.to_string()))?,
@@ -254,6 +303,13 @@ pub fn serve_batch<F: WorkerFleet>(cfg: BatchConfig<F>) -> Result<BatchServer, F
     let handle = tokio::runtime::Handle::current();
 
     let mut handles = Vec::new();
+    if let Some(mut retention) = retention {
+        // Before anything is served that should be gone by now.
+        retention.sweep(&state);
+        let (state, stop) = (Arc::clone(&state), Arc::clone(&stop));
+        handles.push(std::thread::spawn(move || retention.run(&state, &stop)));
+    }
+    resume_in_flight(&state);
     for _ in 0..state.threads.max(1) {
         let server = Arc::clone(&server);
         let stop = Arc::clone(&stop);
@@ -292,6 +348,17 @@ struct BatchRecord {
     in_progress_at: Option<i64>,
     completed_at: Option<i64>,
     cancelled_at: Option<i64>,
+    #[serde(default)]
+    expired_at: Option<i64>,
+    /// Set before the first request is given up because the window has passed. From then on
+    /// the batch is not run again, also if the server is started without enforcing it.
+    #[serde(default)]
+    expiring: bool,
+    #[serde(default)]
+    metadata: Option<BTreeMap<String, String>>,
+    /// Where it may run, as it was when it was created. Empty for anywhere.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    zones: Vec<String>,
     output_file_id: Option<String>,
     error_file_id: Option<String>,
     /// Set when the batch's output (or error) file is deleted, before anything else
@@ -398,6 +465,7 @@ struct Metrics {
     batches_completed: AtomicU64,
     batches_cancelled: AtomicU64,
     batches_failed: AtomicU64,
+    batches_expired: AtomicU64,
     files_uploaded: AtomicU64,
     http_requests: AtomicU64,
     http_errors: AtomicU64,
@@ -412,6 +480,16 @@ struct ServerState<F: WorkerFleet> {
     api_key: Option<String>,
     fleet: Arc<F>,
     run_config: RunConfig,
+    finished: Option<UnboundedSender<BatchObject>>,
+    enforce_completion_window: bool,
+    /// [`BatchConfig::zones`].
+    zones: Vec<String>,
+    /// The workers that a batch is given, or some of them.
+    specs: Vec<WorkerSpec>,
+    /// There is a batch that could not be read, so what it needs is not known.
+    unread: bool,
+    /// Where [`announce`] reads the counts of a batch that has ended.
+    rt: tokio::runtime::Handle,
     /// `Arc`-wrapped (rather than a bare `Mutex`) so [`BatchServer`] — which, unlike
     /// `ServerState`, isn't generic over `F` — can hold its own clone and join every
     /// per-batch supervisor thread on shutdown, not just the HTTP accept threads.
@@ -422,11 +500,37 @@ struct ServerState<F: WorkerFleet> {
     started: Instant,
 }
 
+/// What the directory of a batch holds.
+enum OnDisk {
+    Batch(Box<BatchRecord>),
+    /// No record: it was never finished, or is half deleted.
+    Nothing,
+    /// A record that means nothing, and will not mean more later.
+    Damaged(serde_json::Error),
+    /// There may well be a batch, which has not ended.
+    Unread(std::io::Error),
+}
+
+fn read_batch(dir: &Path) -> OnDisk {
+    match std::fs::read(dir.join("batch.json")) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(record) => OnDisk::Batch(Box::new(record)),
+            Err(e) => OnDisk::Damaged(e),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OnDisk::Nothing,
+        Err(e) => OnDisk::Unread(e),
+    }
+}
+
 impl<F: WorkerFleet> ServerState<F> {
     fn bootstrap(cfg: BatchConfig<F>) -> Result<Self, ForgeError> {
+        let fleet = cfg.fleet.build()?;
+        let specs: Vec<WorkerSpec> = fleet.iter().map(|w| w.spec().clone()).collect();
+        forge_core::check_zones(specs.iter(), &cfg.zones)?;
+
         let data_dir = cfg.data_dir;
-        std::fs::create_dir_all(data_dir.join("files"))?;
-        std::fs::create_dir_all(data_dir.join("batches"))?;
+        private_dir(&data_dir.join("files"))?;
+        private_dir(&data_dir.join("batches"))?;
 
         let mut registry = Registry::default();
         // Re-load the file registry.
@@ -462,38 +566,40 @@ impl<F: WorkerFleet> ServerState<F> {
         // A batch directory whose `batch.json` cannot be parsed is skipped with a loud
         // warning rather than failing the boot: unlike the file registry, one bad batch
         // record costs only that batch's listing, and refusing to start would take the
-        // whole server down over a single job. Its `ckpt.db` and results are untouched
-        // on disk either way.
-        if let Ok(entries) = std::fs::read_dir(data_dir.join("batches")) {
-            for entry in entries.flatten() {
-                let dir = entry.path();
-                let meta = dir.join("batch.json");
-                if !meta.exists() {
-                    continue;
+        // whole server down over a single job.
+        let mut unread = false;
+        for entry in std::fs::read_dir(data_dir.join("batches"))? {
+            let dir = entry?.path();
+            match read_batch(&dir) {
+                OnDisk::Batch(record) => {
+                    registry.batches.insert(
+                        record.id.clone(),
+                        BatchEntry {
+                            record: *record,
+                            dir,
+                            cancel: Arc::new(AtomicBool::new(false)),
+                            task: None,
+                            read_queue: None,
+                        },
+                    );
                 }
-                match std::fs::read(&meta)
-                    .map_err(|e| e.to_string())
-                    .and_then(|b| {
-                        serde_json::from_slice::<BatchRecord>(&b).map_err(|e| e.to_string())
-                    }) {
-                    Ok(record) => {
-                        registry.batches.insert(
-                            record.id.clone(),
-                            BatchEntry {
-                                record,
-                                dir,
-                                cancel: Arc::new(AtomicBool::new(false)),
-                                task: None,
-                                read_queue: None,
-                            },
-                        );
-                    }
-                    Err(e) => tracing::error!(
-                        path = %meta.display(),
+                OnDisk::Nothing => {}
+                OnDisk::Damaged(e) => tracing::error!(
+                    path = %dir.display(),
+                    error = %e,
+                    "damaged batch record; skipping it in the listing (its checkpoint and \
+                     results are on disk until their retention has passed, if there is one)"
+                ),
+                // Not a batch: `lost+found`, or a file that somebody put there.
+                OnDisk::Unread(_) if !retention::is_batch(&dir) => {}
+                OnDisk::Unread(e) => {
+                    unread = true;
+                    tracing::error!(
+                        path = %dir.display(),
                         error = %e,
-                        "unreadable batch record; skipping it in the listing (its \
-                         checkpoint and results are untouched on disk)"
-                    ),
+                        "could not read a batch record; skipping it in the listing. Nothing of \
+                         it is deleted, and no input either, until the server is started again"
+                    );
                 }
             }
         }
@@ -509,8 +615,14 @@ impl<F: WorkerFleet> ServerState<F> {
             data_dir,
             api_key: cfg.api_key,
             fleet: Arc::new(cfg.fleet),
+            finished: cfg.finished,
+            enforce_completion_window: cfg.enforce_completion_window,
+            zones: cfg.zones,
+            specs,
+            rt: tokio::runtime::Handle::current(),
             run_config: cfg.run_config,
             registry: Arc::new(Mutex::new(registry)),
+            unread,
             started: Instant::now(),
         })
     }
@@ -548,7 +660,12 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut new = std::fs::OpenOptions::new();
+        new.write(true).create(true).truncate(true);
+        // The names of the uploads are nobody else's business either.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o660);
+        let mut f = new.open(&tmp)?;
         f.write_all(bytes)?;
         // fsync before the rename: a rename that lands ahead of its data leaves a
         // zero-length file after a power cut, which is exactly the corruption this
@@ -612,24 +729,6 @@ fn secs(ms: i64) -> i64 {
     ms.div_euclid(1000)
 }
 
-/// Seconds in a `completion_window`: `24h`, and the like. `None` for anything else, `0h`
-/// included, which has always been accepted and echoed, and is a batch with no deadline.
-fn window_secs(window: &str) -> Option<i64> {
-    let (n, unit) = window.split_at_checked(window.len().checked_sub(1)?)?;
-    let unit = match unit {
-        "m" => 60,
-        "h" => 60 * 60,
-        "d" => 24 * 60 * 60,
-        _ => return None,
-    };
-    // `parse` alone would take a leading `+`.
-    if !n.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let n: u32 = n.parse().ok().filter(|&n| n > 0)?;
-    Some(i64::from(n) * unit)
-}
-
 impl BatchRecord {
     fn expires_at(&self) -> Option<i64> {
         Some(secs(self.created_at) + window_secs(&self.completion_window)?)
@@ -667,6 +766,8 @@ fn record_to_object(record: &BatchRecord, counts: RequestCounts) -> BatchObject 
         completed_at: record.completed_at.map(secs),
         cancelled_at: record.cancelled_at.map(secs),
         expires_at: record.expires_at(),
+        expired_at: record.expired_at.map(secs),
+        metadata: record.metadata.clone(),
         request_counts: counts,
         // `describe_batch` fills it in, once there is anything to say.
         projection: (record.status == S_IN_PROGRESS)
@@ -676,18 +777,18 @@ fn record_to_object(record: &BatchRecord, counts: RequestCounts) -> BatchObject 
 
 // ───────────────────────────── run-task lifecycle ─────────────────────────────
 
-/// Finalize a batch to a terminal state, minting the output/error File resources that
+/// Finalize a batch to `completed` or `expired`, minting the output/error File resources that
 /// back its results. Idempotent and cancel-aware: it only transitions a batch that is
 /// still `in_progress` (so a cancel that raced the task's completion wins). Called both
 /// by the run task on completion and by a GET that finds a re-listed batch already
 /// drained.
-fn finalize_completed<F: WorkerFleet>(state: &ServerState<F>, id: &str) {
+fn finalize_with_results<F: WorkerFleet>(state: &Arc<ServerState<F>>, id: &str, expired: bool) {
     let mut reg = state.registry.lock().unwrap();
     let Some(entry) = reg.batches.get(id) else {
         return;
     };
     if entry.record.status != S_IN_PROGRESS {
-        return; // already terminal (completed/cancelled/failed) — don't clobber
+        return; // cancelling, or already terminal — don't clobber
     }
     let out_path = entry.out_path();
     let dead_path = entry.dead_path();
@@ -706,19 +807,24 @@ fn finalize_completed<F: WorkerFleet>(state: &ServerState<F>, id: &str) {
     let _ = state.persist_files(&reg.files);
 
     let entry = reg.batches.get_mut(id).unwrap();
-    entry.record.status = S_COMPLETED.to_string();
-    state
-        .metrics
-        .batches_completed
-        .fetch_add(1, Ordering::Relaxed);
-    entry.record.completed_at = Some(now_ms());
+    let (status, at, count) = if expired {
+        let count = &state.metrics.batches_expired;
+        (S_EXPIRED, &mut entry.record.expired_at, count)
+    } else {
+        let count = &state.metrics.batches_completed;
+        (S_COMPLETED, &mut entry.record.completed_at, count)
+    };
+    *at = Some(now_ms());
+    entry.record.status = status.to_string();
+    count.fetch_add(1, Ordering::Relaxed);
     entry.record.output_file_id = output_file_id;
     entry.record.error_file_id = error_file_id;
     persist_batch(&dir, &entry.record);
+    announce(state, id);
 }
 
 /// Mark a batch `failed` (the run task errored, e.g. no worker ever became ready).
-fn finalize_failed<F: WorkerFleet>(state: &ServerState<F>, id: &str) {
+fn finalize_failed<F: WorkerFleet>(state: &Arc<ServerState<F>>, id: &str) {
     let mut reg = state.registry.lock().unwrap();
     let Some(entry) = reg.batches.get_mut(id) else {
         return;
@@ -730,6 +836,7 @@ fn finalize_failed<F: WorkerFleet>(state: &ServerState<F>, id: &str) {
     state.metrics.batches_failed.fetch_add(1, Ordering::Relaxed);
     entry.record.completed_at = Some(now_ms());
     persist_batch(&entry.dir, &entry.record);
+    announce(state, id);
 }
 
 /// Move a `cancelling` batch to `cancelled`, once nothing of its run can still write.
@@ -741,7 +848,7 @@ fn finalize_failed<F: WorkerFleet>(state: &ServerState<F>, id: &str) {
 /// calls this only after its runtime has been dropped, which waits for the writes in
 /// flight. A no-op for any other status, so a cancel that loses the race to a batch
 /// finishing on its own changes nothing.
-fn finalize_cancelled<F: WorkerFleet>(state: &ServerState<F>, id: &str) {
+fn finalize_cancelled<F: WorkerFleet>(state: &Arc<ServerState<F>>, id: &str) {
     let mut reg = state.registry.lock().unwrap();
     let Some(entry) = reg.batches.get_mut(id) else {
         return;
@@ -756,6 +863,31 @@ fn finalize_cancelled<F: WorkerFleet>(state: &ServerState<F>, id: &str) {
         .fetch_add(1, Ordering::Relaxed);
     entry.record.cancelled_at = Some(now_ms());
     persist_batch(&entry.dir, &entry.record);
+    announce(state, id);
+}
+
+/// Tell whoever asked that a batch has ended.
+///
+/// On a thread of its own. The finalizers call this with the registry locked, and
+/// describing the batch locks it again. The runtime's blocking pool would not do either:
+/// reading the counts needs a second thread of it, so enough batches ending together would
+/// each hold one and wait for another.
+fn announce<F: WorkerFleet>(state: &Arc<ServerState<F>>, id: &str) {
+    let Some(finished) = state.finished.clone() else {
+        return;
+    };
+    let (state, batch) = (Arc::clone(state), id.to_string());
+    let told = std::thread::Builder::new()
+        .name(format!("forge-told-{id}"))
+        .spawn(move || {
+            if let Some(batch) = describe_batch(&state.rt, &state, &batch) {
+                // An error means that nobody is listening any more.
+                let _ = finished.send(batch);
+            }
+        });
+    if let Err(e) = told {
+        tracing::error!(batch = %id, error = %e, "could not tell that the batch has ended");
+    }
 }
 
 /// Reshape a raw forge results file (`out.jsonl` / its `.dead.jsonl` sibling) into the
@@ -1014,15 +1146,35 @@ fn run_supervisor<F: WorkerFleet>(
         tokio::select! {
             biased;
             _ = watch_cancel(&cancel) => None,               // cancelled → stop
-            r = run_batch_inner(&state, &dir, &input_path) => Some(r),
+            r = run_batch_inner(&state, &id, &dir, &input_path) => Some(r),
         }
     });
     // Dropping the runtime waits for the blocking writes the run had in flight. Only
     // then may the status say the batch is over: see `finalize_cancelled`.
     drop(rt);
 
+    // Likewise for a batch that is out of time: what is not in its results by now, and it
+    // may have been in flight, is what it did not finish.
+    let outcome = match outcome {
+        Some(Ok(Ran::OutOfTime)) => {
+            if let Some(entry) = state.registry.lock().unwrap().batches.get_mut(&id) {
+                entry.record.expiring = true;
+                persist_batch(&dir, &entry.record);
+            }
+            state.rt.block_on(expire(&id, &dir, &cancel)).map(Ok)
+        }
+        Some(Ok(Ran::ToTheEnd)) => Some(Ok(0)),
+        Some(Err(e)) => Some(Err(e)),
+        None => None,
+    };
+
     match outcome {
-        Some(Ok(())) => finalize_completed(&state, &id),
+        Some(Ok(expired)) => {
+            if expired > 0 {
+                tracing::warn!(batch = %id, expired, "batch is past its completion window");
+            }
+            finalize_with_results(&state, &id, expired > 0);
+        }
         Some(Err(e)) => {
             tracing::warn!(batch = %id, error = %e, "batch run failed");
             finalize_failed(&state, &id);
@@ -1044,13 +1196,110 @@ async fn watch_cancel(cancel: &AtomicBool) {
     }
 }
 
+/// Resolve once the clock reaches `at`, in Unix seconds. It looks again every minute,
+/// because a sleep does not count the time that the machine is suspended.
+async fn until(at: i64) {
+    loop {
+        let left = at - secs(now_ms());
+        if left <= 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(left.min(60) as u64)).await;
+    }
+}
+
+/// How the run of a batch ended.
+enum Ran {
+    ToTheEnd,
+    /// The completion window is enforced, and has passed.
+    OutOfTime,
+}
+
+/// [`expire_rest`], for as long as it takes. An error is not the end of the batch: `failed`
+/// would leave the client without a file of the results that are there. It is the disk's, most
+/// likely, and somebody will make room on it. `None` if told to stop.
+async fn expire(id: &str, dir: &Path, stop: &AtomicBool) -> Option<u64> {
+    let mut wait = Duration::from_secs(1);
+    loop {
+        let e = match expire_rest(dir, stop).await {
+            Ok(expired) => return expired,
+            Err(e) => e,
+        };
+        tracing::error!(
+            batch = %id, error = %e,
+            "could not write down what an expired batch did not finish; trying again"
+        );
+        tokio::select! {
+            _ = watch_cancel(stop) => return None,
+            _ = tokio::time::sleep(wait) => wait = (wait * 2).min(Duration::from_secs(60)),
+        }
+    }
+}
+
+/// Give every item that has no result a `batch_expired` line in the error file, as OpenAI
+/// does, and say how many there are. `None` if told to stop first; doing it again carries on.
+///
+/// The queue learns first what the results hold. The run may have been stopped after writing
+/// a result and before recording it, and that item is finished.
+async fn expire_rest(dir: &Path, stop: &AtomicBool) -> Result<Option<u64>, ForgeError> {
+    const PAGE: usize = 1000;
+    let queue = SqliteQueue::open(dir.join("ckpt.db"))?;
+    let mut results = JsonlTerminalReader::new(dir.join(RAW_OUTPUT));
+    let mut expired = 0;
+    loop {
+        let page = results.next_batch(PAGE).await?;
+        if page.is_empty() {
+            break;
+        }
+        // From an earlier go at this.
+        let ours = |r: &&TerminalRecord| r.last_error.as_deref() == Some(EXPIRED_MESSAGE);
+        expired += page.dead.iter().filter(ours).count() as u64;
+        queue.settle(&page.done, &page.dead).await?;
+    }
+
+    let store = JsonlStore::new(dir.join(RAW_OUTPUT));
+    while !stop.load(Ordering::SeqCst) {
+        let rest = queue.unfinished(PAGE).await?;
+        if rest.is_empty() {
+            return Ok(Some(expired));
+        }
+        let mut dead = Vec::with_capacity(rest.len());
+        for (custom_id, attempt) in rest {
+            let line = ItemResult {
+                custom_id: custom_id.clone(),
+                response: None,
+                error: Some(ItemError {
+                    code: EXPIRED_CODE.to_string(),
+                    message: EXPIRED_MESSAGE.to_string(),
+                }),
+                usage: TokenUsage::default(),
+                worker_id: String::new(),
+                zone: None,
+                latency_ms: 0,
+                attempt,
+                completed_at: now_ms(),
+            };
+            store.dead_letter(&line).await?;
+            dead.push(TerminalRecord {
+                custom_id,
+                attempts: None,
+                last_error: Some(EXPIRED_MESSAGE.to_string()),
+            });
+        }
+        queue.settle(&[], &dead).await?;
+        expired += dead.len() as u64;
+    }
+    Ok(None)
+}
+
 /// Hydrate the queue from the input file, then drive [`BatchRun`] over the fleet into a
 /// per-batch [`JsonlStore`]. Runs entirely on the supervisor's current-thread runtime.
 async fn run_batch_inner<F: WorkerFleet>(
     state: &Arc<ServerState<F>>,
+    id: &str,
     dir: &Path,
     input_path: &Path,
-) -> Result<(), ForgeError> {
+) -> Result<Ran, ForgeError> {
     let queue = SqliteQueue::open(dir.join("ckpt.db"))?;
     let reject = dir.join("input.reject.jsonl");
     let stats = forge_shard::ingest_jsonl_with_rejects(&queue, input_path, Some(&reject)).await?;
@@ -1063,29 +1312,83 @@ async fn run_batch_inner<F: WorkerFleet>(
     // Nothing hydrated (empty or fully-malformed input): it's already drained, so the
     // batch completes immediately without spinning up the fleet.
     if queue.counts().await?.total() == 0 {
-        return Ok(());
+        return Ok(Ran::ToTheEnd);
     }
 
-    let workers = state.fleet.build()?;
+    let Some(record) = ({
+        let reg = state.registry.lock().unwrap();
+        reg.batches.get(id).map(|e| e.record.clone())
+    }) else {
+        return Ok(Ran::ToTheEnd); // not there to report to
+    };
+    let due = match record.expiring {
+        true => Some(0),
+        false if state.enforce_completion_window => record.expires_at(),
+        false => None,
+    };
+    let out_of_time = async {
+        match due {
+            Some(due) => until(due).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = out_of_time => Ok(Ran::OutOfTime),
+        ran = drain(state, &record, dir, queue) => ran.map(|()| Ran::ToTheEnd),
+    }
+}
+
+/// Run what is in the queue, for as long as it takes.
+async fn drain<F: WorkerFleet>(
+    state: &Arc<ServerState<F>>,
+    batch: &BatchRecord,
+    dir: &Path,
+    queue: SqliteQueue,
+) -> Result<(), ForgeError> {
+    // They were checked when the batch was created.
+    let terms = Terms::of(batch.metadata.as_ref()).map_err(ForgeError::Config)?;
+    let mut workers = state.fleet.build_with(terms.weight)?;
+    let zones = match batch.zones.is_empty() {
+        true => &state.zones,
+        false => &batch.zones,
+    };
+    workers.retain(|w| in_zones(w.spec(), zones));
+    if workers.is_empty() {
+        // It had one when it was created, so the server was started again without it. It is
+        // not sent anywhere else, and it is not failed for a mistake that is not its own.
+        tracing::error!(
+            batch = %batch.id, ?zones,
+            "no worker is in the zone of this batch any more; it waits for a server that has one"
+        );
+        std::future::pending::<()>().await;
+    }
     let store = JsonlStore::new(dir.join(RAW_OUTPUT));
-    let run = BatchRun::new(queue, workers, store).with_config(state.run_config);
+    let mut run = BatchRun::new(queue, workers, store).with_config(state.run_config);
+    if let Some(due) = batch.expires_at() {
+        run = run.with_deadline(due * 1000);
+    }
+    let mut fleet_works = false;
     loop {
         match run.run().await {
             Ok(_) => return Ok(()),
             // A fleet that has never served this batch is most likely misconfigured, and
             // the client should hear so. One that *has* is down — rebooting, reloading a
             // model, waiting on spot capacity — and nobody is awake to resubmit, so keep
-            // the batch and go on waiting. A cancel or a shutdown still ends the wait.
+            // the batch and go on waiting. So too if a worker is up and what is left is for
+            // others: this batch may name nothing that the one that is up serves, or have come
+            // after the day's budget was spent. A cancel or a shutdown still ends the wait.
             Err(e @ ForgeError::WorkerUnavailable { .. }) => {
                 let c = run.queue().counts().await?;
-                if c.done + c.dead == 0 {
+                fleet_works |= c.done + c.dead > 0 || run.any_up();
+                if !fleet_works {
                     return Err(e);
                 }
                 tracing::warn!(
                     error = %e,
                     done = c.done,
                     pending = c.pending,
-                    "the whole fleet is down; batch kept in progress until it returns"
+                    "no worker can take what is left; batch kept in progress until one can"
                 );
                 // `run` has already waited out the grace, unless that is zero.
                 tokio::time::sleep(state.run_config.poll_interval).await;
@@ -1202,33 +1505,44 @@ fn handle_request<F: WorkerFleet>(
     }
 
     state.metrics.http_errors.fetch_add(1, Ordering::Relaxed);
-    respond_text(req, 404, "no such route");
+    respond_error(req, 404, "no such route");
 }
 
 // ───────────────────────────── file handlers ─────────────────────────────
 
 fn upload_file<F: WorkerFleet>(mut req: tiny_http::Request, state: &Arc<ServerState<F>>) {
-    // Optional `?filename=` (default `batch.jsonl`). The MVP accepts the raw JSONL as
-    // the request body (see the crate-level note on the multipart compromise).
-    let raw_url = req.url().to_string();
-    let filename = query_param(&raw_url, "filename").unwrap_or_else(|| "batch.jsonl".to_string());
-
     let body = match read_body_capped(req.as_reader(), MAX_UPLOAD_BYTES) {
         Ok(Some(b)) => b,
-        Ok(None) => return respond_text(req, 413, "upload body exceeds the size limit"),
-        Err(_) => return respond_text(req, 400, "could not read upload body"),
+        Ok(None) => return respond_error(req, 413, "upload body exceeds the size limit"),
+        Err(_) => return respond_error(req, 400, "could not read upload body"),
     };
+    // A form, as the OpenAI SDKs send it, or else the JSONL itself.
+    let content_type = header_value(req.headers(), "content-type").unwrap_or_default();
+    let file = if form::is_form(&content_type) {
+        match form::file(&content_type, &body) {
+            Ok(file) => file,
+            Err(why) => return respond_error(req, 400, why),
+        }
+    } else {
+        form::File {
+            name: None,
+            content: &body,
+        }
+    };
+    let filename = query_param(req.url(), "filename")
+        .or(file.name)
+        .unwrap_or_else(|| "batch.jsonl".to_string());
 
     let id = format!("file-{}", rand_hex(12));
     let path = state.data_dir.join("files").join(format!("{id}.jsonl"));
-    if let Err(e) = std::fs::write(&path, &body) {
+    if let Err(e) = std::fs::write(&path, file.content) {
         return respond_internal(req, "persisting an upload", e);
     }
 
     let record = FileRecord {
         id: id.clone(),
         filename,
-        bytes: body.len() as u64,
+        bytes: file.content.len() as u64,
         created_at: now_ms(),
         purpose: "batch".to_string(),
         path,
@@ -1252,7 +1566,7 @@ fn file_object<F: WorkerFleet>(req: tiny_http::Request, state: &Arc<ServerState<
             200,
             serde_json::to_string(&f.to_object()).unwrap_or_default(),
         ),
-        None => respond_text(req, 404, "no such file"),
+        None => respond_error(req, 404, "no such file"),
     }
 }
 
@@ -1273,7 +1587,7 @@ fn list_files<F: WorkerFleet>(req: tiny_http::Request, state: &Arc<ServerState<F
     };
     match list_page(req.url(), data, |f| f.id.as_str()) {
         Ok(page) => respond_json(req, 200, serde_json::to_string(&page).unwrap_or_default()),
-        Err(msg) => respond_text(req, 400, &msg),
+        Err(msg) => respond_error(req, 400, &msg),
     }
 }
 
@@ -1404,8 +1718,8 @@ fn delete_file<F: WorkerFleet>(req: tiny_http::Request, state: &Arc<ServerState<
     };
 
     match outcome {
-        Outcome::Missing => respond_text(req, 404, "no such file"),
-        Outcome::InUse(batch) => respond_text(
+        Outcome::Missing => respond_error(req, 404, "no such file"),
+        Outcome::InUse(batch) => respond_error(
             req,
             409,
             &format!(
@@ -1453,7 +1767,7 @@ fn file_content<F: WorkerFleet>(req: tiny_http::Request, state: &Arc<ServerState
         let reg = state.registry.lock().unwrap();
         match reg.files.get(id) {
             Some(f) => f.clone(),
-            None => return respond_text(req, 404, "no such file"),
+            None => return respond_error(req, 404, "no such file"),
         }
     };
 
@@ -1472,7 +1786,7 @@ fn file_content<F: WorkerFleet>(req: tiny_http::Request, state: &Arc<ServerState
             }
             let _ = req.respond(resp);
         }
-        Err(_) => respond_text(req, 404, "file bytes missing"),
+        Err(_) => respond_error(req, 404, "file bytes missing"),
     }
 }
 
@@ -1481,17 +1795,47 @@ fn file_content<F: WorkerFleet>(req: tiny_http::Request, state: &Arc<ServerState
 fn create_batch<F: WorkerFleet>(mut req: tiny_http::Request, state: &Arc<ServerState<F>>) {
     let body = match read_body_capped(req.as_reader(), MAX_BATCH_REQUEST_BYTES) {
         Ok(Some(b)) => b,
-        Ok(None) => return respond_text(req, 413, "request body exceeds the size limit"),
-        Err(_) => return respond_text(req, 400, "unreadable request body"),
+        Ok(None) => return respond_error(req, 413, "request body exceeds the size limit"),
+        Err(_) => return respond_error(req, 400, "unreadable request body"),
     };
     let request: CreateBatchRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
-        Err(e) => return respond_text(req, 400, &format!("bad request body: {e}")),
+        Err(e) => return respond_error(req, 400, &format!("bad request body: {e}")),
     };
+    if let Err(why) = request.check_metadata() {
+        return respond_error(req, 400, why);
+    }
+    let terms = match Terms::of(request.metadata.as_ref()) {
+        Ok(terms) => terms,
+        Err(why) => return respond_error(req, 400, &why),
+    };
+    let zones = match terms.zones.is_empty() {
+        true => state.zones.clone(),
+        false => terms.zones,
+    };
+    if let Err(why) = forge_core::check_zones(state.specs.iter(), &zones) {
+        let why = match why {
+            ForgeError::Config(why) => why,
+            other => other.to_string(),
+        };
+        return respond_error(req, 400, &why);
+    }
+    let window = request.completion_window.as_deref().unwrap_or("24h");
+    if state.enforce_completion_window && window_secs(window).is_none() {
+        // Without enforcement it is only echoed, as it always was.
+        return respond_error(
+            req,
+            400,
+            &format!(
+                "`completion_window` must be a whole number of m, h or d, like `24h`, not \
+                 {window:?}: this server ends a batch when it has passed"
+            ),
+        );
+    }
 
     let id = format!("batch-{}", rand_hex(12));
     let dir = state.data_dir.join("batches").join(&id);
-    if let Err(e) = std::fs::create_dir_all(&dir) {
+    if let Err(e) = private_dir(&dir) {
         return respond_internal(req, "creating a batch directory", e);
     }
 
@@ -1500,9 +1844,7 @@ fn create_batch<F: WorkerFleet>(mut req: tiny_http::Request, state: &Arc<ServerS
         id: id.clone(),
         endpoint: request.endpoint.clone(),
         input_file_id: request.input_file_id.clone(),
-        completion_window: request
-            .completion_window
-            .unwrap_or_else(|| "24h".to_string()),
+        completion_window: window.to_string(),
         // We go straight to in_progress (a brief "validating" is elided; the queue is
         // hydrated by the run task we're about to spawn).
         status: S_IN_PROGRESS.to_string(),
@@ -1510,6 +1852,10 @@ fn create_batch<F: WorkerFleet>(mut req: tiny_http::Request, state: &Arc<ServerS
         in_progress_at: Some(now),
         completed_at: None,
         cancelled_at: None,
+        expired_at: None,
+        expiring: false,
+        metadata: request.metadata,
+        zones,
         output_file_id: None,
         error_file_id: None,
         output_deleted: false,
@@ -1544,7 +1890,7 @@ fn create_batch<F: WorkerFleet>(mut req: tiny_http::Request, state: &Arc<ServerS
     };
     let Some(input_path) = input_path else {
         let _ = std::fs::remove_dir_all(&dir);
-        return respond_text(
+        return respond_error(
             req,
             404,
             &format!("no such input_file_id: {}", request.input_file_id),
@@ -1622,7 +1968,7 @@ fn batch_results<F: WorkerFleet>(req: tiny_http::Request, state: &Arc<ServerStat
                 e.record.output_deleted,
                 e.record.error_deleted,
             ),
-            None => return respond_text(req, 404, "no such batch"),
+            None => return respond_error(req, 404, "no such batch"),
         }
     };
     let raw_url = req.url().to_string();
@@ -1632,7 +1978,7 @@ fn batch_results<F: WorkerFleet>(req: tiny_http::Request, state: &Arc<ServerStat
         None | Some("output") => (!output_deleted).then(|| dir.join(RAW_OUTPUT)),
         Some("error") => (!error_deleted).then(|| dir.join(RAW_ERROR)),
         Some(other) => {
-            return respond_text(
+            return respond_error(
                 req,
                 400,
                 &format!("unknown kind {other:?}: expected `output` or `error`"),
@@ -1643,7 +1989,7 @@ fn batch_results<F: WorkerFleet>(req: tiny_http::Request, state: &Arc<ServerStat
         None => 0,
         Some(Ok(n)) => n,
         Some(Err(_)) => {
-            return respond_text(
+            return respond_error(
                 req,
                 400,
                 "`after` must be a byte cursor, as returned in x-forge-next-after",
@@ -1667,7 +2013,7 @@ fn batch_results<F: WorkerFleet>(req: tiny_http::Request, state: &Arc<ServerStat
             (Box::new(ReshapeReader::new(lines)), end)
         }
         Ok(None) => (Box::new(std::io::empty()), after),
-        Err(CursorError::Invalid(msg)) => return respond_text(req, 400, &msg),
+        Err(CursorError::Invalid(msg)) => return respond_error(req, 400, &msg),
         Err(CursorError::Io(e)) => return respond_internal(req, "reading batch results", e),
     };
 
@@ -1823,6 +2169,7 @@ fn serve_metrics<F: WorkerFleet>(
         S_CANCELLING,
         S_CANCELLED,
         S_FAILED,
+        S_EXPIRED,
     ] {
         by_status.entry(st).or_insert(0);
     }
@@ -1897,6 +2244,11 @@ fn serve_metrics<F: WorkerFleet>(
             "forge_batches_failed_total",
             "Batches that reached `failed` since start.",
             m.batches_failed.load(Ordering::Relaxed),
+        ),
+        (
+            "forge_batches_expired_total",
+            "Batches that reached `expired` since start.",
+            m.batches_expired.load(Ordering::Relaxed),
         ),
         (
             "forge_files_uploaded_total",
@@ -2018,16 +2370,20 @@ fn get_batch<F: WorkerFleet>(
     state: &Arc<ServerState<F>>,
     id: &str,
 ) {
-    // Snapshot status + whether a run task is still attached (this-process only).
+    // Snapshot status + whether a run task is still attached (this-process only). One that
+    // is expiring is its supervisor's to end, which knows if anything did expire.
     let (status, task_running, exists) = {
         let reg = state.registry.lock().unwrap();
         match reg.batches.get(id) {
-            Some(e) => (e.record.status.clone(), e.task.is_some(), true),
+            Some(e) => {
+                let has_task = e.task.is_some() || e.record.expiring;
+                (e.record.status.clone(), has_task, true)
+            }
             None => (String::new(), false, false),
         }
     };
     if !exists {
-        return respond_text(req, 404, "no such batch");
+        return respond_error(req, 404, "no such batch");
     }
 
     // Restart recovery: a batch left `in_progress` with no running task (its process
@@ -2038,12 +2394,12 @@ fn get_batch<F: WorkerFleet>(
         && !task_running
         && read_counts(rt, state, id).is_some_and(|c| c.total() > 0 && c.is_drained())
     {
-        finalize_completed(state, id);
+        finalize_with_results(state, id, false);
     }
 
     match describe_batch(rt, state, id) {
         Some(object) => respond_json(req, 200, serde_json::to_string(&object).unwrap_or_default()),
-        None => respond_text(req, 404, "no such batch"),
+        None => respond_error(req, 404, "no such batch"),
     }
 }
 
@@ -2066,7 +2422,7 @@ fn list_batches<F: WorkerFleet>(
     }
     match list_page(req.url(), data, |b| b.id.as_str()) {
         Ok(page) => respond_json(req, 200, serde_json::to_string(&page).unwrap_or_default()),
-        Err(msg) => respond_text(req, 400, &msg),
+        Err(msg) => respond_error(req, 400, &msg),
     }
 }
 
@@ -2079,7 +2435,7 @@ fn cancel_batch<F: WorkerFleet>(
     {
         let mut reg = state.registry.lock().unwrap();
         let Some(entry) = reg.batches.get_mut(id) else {
-            return respond_text(req, 404, "no such batch");
+            return respond_error(req, 404, "no such batch");
         };
         // Anything but in progress → returned unchanged (a finished batch cannot be
         // cancelled, and a cancelling one is already on its way).
@@ -2100,7 +2456,7 @@ fn cancel_batch<F: WorkerFleet>(
     // at the moment of cancellation, not a hardcoded all-zero placeholder.
     match describe_batch(rt, state, id) {
         Some(object) => respond_json(req, 200, serde_json::to_string(&object).unwrap_or_default()),
-        None => respond_text(req, 404, "no such batch"),
+        None => respond_error(req, 404, "no such batch"),
     }
 }
 
@@ -2147,12 +2503,8 @@ fn respond_json(req: tiny_http::Request, code: u16, body: String) {
     let _ = req.respond(resp);
 }
 
-fn respond_text(req: tiny_http::Request, code: u16, msg: &str) {
-    let mut resp = tiny_http::Response::from_string(msg.to_string()).with_status_code(code);
-    if let Some(h) = request_id_header() {
-        resp.add_header(h);
-    }
-    let _ = req.respond(resp);
+fn respond_error(req: tiny_http::Request, status: u16, message: &str) {
+    respond_json(req, status, openai::error_body(None, message));
 }
 
 /// Respond to an internal failure without describing the server.
@@ -2175,7 +2527,10 @@ fn respond_internal(req: tiny_http::Request, context: &'static str, err: impl st
 fn respond_unauthorized(req: tiny_http::Request) {
     let hdr =
         tiny_http::Header::from_bytes(&b"WWW-Authenticate"[..], &b"Bearer"[..]).expect("static");
-    let resp = tiny_http::Response::from_string("unauthorized")
+    let message = "a valid `Authorization: Bearer <key>` header is required";
+    let body = openai::error_body(Some("invalid_api_key"), message);
+    let resp = tiny_http::Response::from_string(body)
+        .with_header(json_header())
         .with_header(hdr)
         .with_status_code(401);
     let _ = req.respond(resp);
@@ -2261,26 +2616,67 @@ mod tests {
         assert_eq!(project("soon", Some(2.0), 1_000), (Some(4_600), None));
     }
 
-    #[test]
-    fn completion_windows_are_read_as_openai_writes_them() {
-        assert_eq!(window_secs("24h"), Some(86_400));
-        assert_eq!(window_secs("90m"), Some(5_400));
-        assert_eq!(window_secs("7d"), Some(604_800));
-        for other in [
-            "0h",
-            "+1h",
-            "",
-            "h",
-            "24",
-            "-1h",
-            "1.5h",
-            "24 h",
-            "1é",
-            "é",
-            "99999999999h",
-        ] {
-            assert_eq!(window_secs(other), None, "{other}");
+    fn done(id: &str) -> ItemResult {
+        serde_json::from_value(serde_json::json!({
+            "custom_id": id, "response": {"status_code": 200, "body": {}}, "error": null,
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            "worker_id": "w", "latency_ms": 1, "attempt": 1, "completed_at": 0,
+        }))
+        .unwrap()
+    }
+
+    /// `a` is written and not recorded, which is what a run leaves that stops in between.
+    /// The first go at expiring the rest is stopped right after it has written `b`.
+    #[tokio::test]
+    async fn expiring_the_rest_can_be_stopped_and_finished_later() {
+        let dir = scratch("expire");
+        let queue = SqliteQueue::open(dir.join("ckpt.db")).unwrap();
+        let items = ["a", "b", "c"].map(|id| {
+            let item = serde_json::json!({"custom_id": id, "body": {}});
+            serde_json::from_value(item).unwrap()
+        });
+        queue.enqueue(&items).await.unwrap();
+        let store = JsonlStore::new(dir.join(RAW_OUTPUT));
+        store.put(&done("a")).await.unwrap();
+
+        let stopped = expire_rest(&dir, &AtomicBool::new(true)).await.unwrap();
+        assert_eq!(stopped, None);
+        assert_eq!(queue.counts().await.unwrap().done, 1);
+        let expired = |id: &str| ItemResult {
+            response: None,
+            error: Some(ItemError {
+                code: EXPIRED_CODE.into(),
+                message: EXPIRED_MESSAGE.into(),
+            }),
+            ..done(id)
+        };
+        store.dead_letter(&expired("b")).await.unwrap();
+
+        let go_on = AtomicBool::new(false);
+        // The second time there is nothing left to do, and the answer is the same.
+        for _ in 0..2 {
+            assert_eq!(expire_rest(&dir, &go_on).await.unwrap(), Some(2));
         }
+        let counts = queue.counts().await.unwrap();
+        assert_eq!((counts.done, counts.dead, counts.total()), (1, 2, 3));
+        let errors = std::fs::read_to_string(dir.join(RAW_ERROR)).unwrap();
+        assert_eq!(errors.lines().count(), 2, "{errors}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The window can pass at the moment the last item is done. That batch is complete.
+    #[tokio::test]
+    async fn a_batch_with_nothing_left_has_nothing_to_expire() {
+        let dir = scratch("nothing-left");
+        let queue = SqliteQueue::open(dir.join("ckpt.db")).unwrap();
+        let item = serde_json::json!({"custom_id": "a", "body": {}});
+        let item = serde_json::from_value(item).unwrap();
+        queue.enqueue(&[item]).await.unwrap();
+        let store = JsonlStore::new(dir.join(RAW_OUTPUT));
+        store.put(&done("a")).await.unwrap();
+        let expired = expire_rest(&dir, &AtomicBool::new(false)).await.unwrap();
+        assert_eq!(expired, Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

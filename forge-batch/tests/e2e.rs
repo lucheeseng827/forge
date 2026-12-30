@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use forge_batch::{serve_batch, BatchConfig, WorkerFleet};
+use forge_batch::{serve_batch, BatchConfig, BatchServer, WorkerFleet};
 use forge_core::{
     EndpointKind, ForgeError, Item, ItemResponse, ItemResult, RunConfig, TokenUsage, Worker,
     WorkerSpec,
@@ -59,6 +59,7 @@ impl Worker for EchoWorker {
                 ..Default::default()
             },
             worker_id: self.spec.worker_id.clone(),
+            zone: None,
             latency_ms: 1,
             attempt: 1,
             completed_at: 0,
@@ -116,6 +117,7 @@ impl Worker for SlowEchoWorker {
                 ..Default::default()
             },
             worker_id: self.spec.worker_id.clone(),
+            zone: None,
             latency_ms: 200,
             attempt: 1,
             completed_at: 0,
@@ -154,6 +156,10 @@ fn config(dir: std::path::PathBuf, api_key: Option<String>) -> BatchConfig<MockF
             ..RunConfig::default()
         },
         threads: 2,
+        finished: None,
+        enforce_completion_window: false,
+        zones: Vec::new(),
+        retention: None,
     }
 }
 
@@ -171,6 +177,10 @@ fn slow_config(dir: std::path::PathBuf) -> BatchConfig<SlowMockFleet> {
             ..RunConfig::default()
         },
         threads: 2,
+        finished: None,
+        enforce_completion_window: false,
+        zones: Vec::new(),
+        retention: None,
     }
 }
 
@@ -194,7 +204,7 @@ async fn full_openai_batch_flow_against_a_mock_worker() {
     let base = server.base_url();
     let client = reqwest::Client::new();
 
-    // 1) Upload the input file (raw JSONL body; MVP multipart compromise).
+    // 1) Upload the input file, as the raw body.
     let n = 6usize;
     let body = (0..n)
         .map(|i| input_line(&format!("req-{i}")))
@@ -1804,6 +1814,611 @@ async fn deleted_results_stay_deleted_even_if_their_bytes_survive() {
         "deleted results were served after a restart"
     );
     assert!(!raw.exists(), "startup removes the deleted results' bytes");
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Whoever starts the server can ask to be told of each batch that ends. What they get has
+/// to be what the API says of it, final counts included, or they would have to ask again.
+#[tokio::test]
+async fn a_batch_that_ends_is_told_of_once_as_the_api_shows_it() {
+    let client = reqwest::Client::new();
+    let (tx, mut told) = tokio::sync::mpsc::unbounded_channel();
+    let lines = |n: usize| {
+        let lines: Vec<String> = (0..n).map(|i| input_line(&format!("r{i}"))).collect();
+        lines.join("\n")
+    };
+
+    let dir = tmp_dir("told-completed");
+    let server = serve_batch(BatchConfig {
+        finished: Some(tx.clone()),
+        ..config(dir.clone(), None)
+    })
+    .expect("serve");
+    let base = server.base_url();
+    let input = upload(&client, &base, lines(20)).await;
+    let id = create(&client, &base, &input).await;
+    let batch = told.recv().await.unwrap();
+    assert_eq!((&*batch.id, &*batch.status), (&*id, "completed"));
+    assert_eq!(batch.request_counts.completed, 20);
+    assert!(batch.output_file_id.is_some());
+    let served = get_json(&client, format!("{base}/v1/batches/{id}")).await;
+    assert_eq!(serde_json::to_value(&batch).unwrap(), served);
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = tmp_dir("told-cancelled");
+    let server = serve_batch(BatchConfig {
+        finished: Some(tx),
+        ..slow_config(dir.clone())
+    })
+    .expect("serve");
+    let base = server.base_url();
+    let input = upload(&client, &base, lines(50)).await;
+    let cancelled = create(&client, &base, &input).await;
+    let _still_running = create(&client, &base, &input).await;
+    let url = format!("{base}/v1/batches/{cancelled}");
+    client.post(format!("{url}/cancel")).send().await.unwrap();
+    let batch = told.recv().await.unwrap();
+    assert_eq!((&*batch.id, &*batch.status), (&*cancelled, "cancelled"));
+    let served = get_json(&client, url).await;
+    assert_eq!(serde_json::to_value(&batch).unwrap(), served);
+
+    // Stopping the server ends no batch: the one still running goes on at the next start.
+    server.shutdown();
+    let end = tokio::time::timeout(Duration::from_secs(10), told.recv()).await;
+    assert!(end.expect("the channel closes").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// More of them than the runtime of `forge serve-batch` has threads for blocking work. They
+/// end together when a server starts again and finds them half cancelled.
+#[test]
+fn batches_that_end_together_are_all_told_of() {
+    const N: usize = 3 * forge_core::MAX_BLOCKING_THREADS;
+    forge_core::runtime().block_on(async {
+        let client = reqwest::Client::new();
+        let dir = tmp_dir("told-together");
+        let server = serve_batch(slow_config(dir.clone())).expect("serve");
+        let base = server.base_url();
+        let lines: Vec<String> = (0..500).map(|i| input_line(&format!("r{i}"))).collect();
+        let input = upload(&client, &base, lines.join("\n")).await;
+        let mut ids = std::collections::BTreeSet::new();
+        for _ in 0..N {
+            ids.insert(create(&client, &base, &input).await);
+        }
+        server.shutdown();
+        for id in &ids {
+            let record = dir.join("batches").join(id).join("batch.json");
+            let text = std::fs::read_to_string(&record).unwrap();
+            let text = text.replace("\"in_progress\"", "\"cancelling\"");
+            std::fs::write(&record, text).unwrap();
+        }
+
+        let (tx, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let server = serve_batch(BatchConfig {
+            finished: Some(tx),
+            ..slow_config(dir.clone())
+        })
+        .expect("serve");
+        for _ in 0..N {
+            let batch = tokio::time::timeout(Duration::from_secs(20), told.recv()).await;
+            let batch = batch.expect("told of in time").unwrap();
+            assert_eq!(batch.status, "cancelled");
+            assert!(ids.remove(&batch.id), "told of twice: {}", batch.id);
+        }
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// The SDKs send a form around the file. Storing all of it gave a file of the wrong size
+/// and name, and a false warning in the log for every line of the wrapper.
+#[tokio::test]
+async fn an_upload_in_a_form_is_stored_as_the_file_in_it() {
+    let dir = tmp_dir("form");
+    let server = serve_batch(config(dir.clone(), None)).expect("serve");
+    let files = format!("{}/v1/files", server.base_url());
+    let client = reqwest::Client::new();
+    let upload = |url: String, body: String| {
+        let form = "multipart/form-data; boundary=b0";
+        let request = client.post(url).header("content-type", form).body(body);
+        async { request.send().await.unwrap() }
+    };
+    let jsonl = input_line("a") + "\n" + &input_line("b") + "\n";
+    let form = format!(
+        "--b0\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n\
+         --b0\r\nContent-Disposition: form-data; name=\"file\"; filename=\"in.jsonl\"\r\n\
+         Content-Type: application/octet-stream\r\n\r\n{jsonl}\r\n--b0--\r\n"
+    );
+
+    let file: Value = upload(files.clone(), form.clone())
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(file["filename"], "in.jsonl");
+    assert_eq!(file["bytes"], jsonl.len());
+    let content = format!("{files}/{}/content", file["id"].as_str().unwrap());
+    let stored = client.get(content).send().await.unwrap();
+    assert_eq!(stored.text().await.unwrap(), jsonl);
+
+    let named: Value = upload(format!("{files}?filename=mine.jsonl"), form.clone())
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(named["filename"], "mine.jsonl", "asked for by name");
+
+    // Broken off in the file. Nothing is kept of it.
+    let refused = upload(files.clone(), form[..form.len() - 20].to_string()).await;
+    assert_eq!(refused.status(), 400);
+    let list: Value = client
+        .get(&files)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list["data"].as_array().unwrap().len(), 2);
+    assert_eq!(std::fs::read_dir(dir.join("files")).unwrap().count(), 2);
+
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The SDKs print the message of an error in this shape, and only the status of any other.
+#[tokio::test]
+async fn refusals_have_the_shape_the_openai_sdks_read() {
+    let dir = tmp_dir("errors");
+    let server = serve_batch(config(dir.clone(), Some("key".into()))).expect("serve");
+    let base = server.base_url();
+    let client = reqwest::Client::new();
+    let batches = format!("{base}/v1/batches");
+    for (request, status, code, says) in [
+        (client.get(&batches), 401, Some("invalid_api_key"), "Bearer"),
+        (
+            client.get(format!("{batches}/nope")).bearer_auth("key"),
+            404,
+            None,
+            "no such batch",
+        ),
+        (
+            client.post(&batches).body("{}").bearer_auth("key"),
+            400,
+            None,
+            "input_file_id",
+        ),
+    ] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        let body: Value = response.json().await.unwrap();
+        let error = &body["error"];
+        assert_eq!(error["type"], "invalid_request_error");
+        assert_eq!(error["code"].as_str(), code);
+        assert!(error["message"].as_str().unwrap().contains(says), "{body}");
+    }
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_batch_keeps_the_metadata_it_was_given() {
+    let dir = tmp_dir("metadata");
+    let client = reqwest::Client::new();
+    let server = serve_batch(config(dir.clone(), None)).expect("serve");
+    let base = server.base_url();
+    let input = upload(&client, &base, input_line("a")).await;
+    let submit = |base: &str, metadata: Value| {
+        let batch = serde_json::json!({
+            "input_file_id": input,
+            "endpoint": "/v1/chat/completions",
+            "metadata": metadata,
+        });
+        let request = client.post(format!("{base}/v1/batches")).json(&batch);
+        async { request.send().await.unwrap() }
+    };
+
+    let given = serde_json::json!({"job": "nightly", "dataset": "données"});
+    let batch: Value = submit(&base, given.clone()).await.json().await.unwrap();
+    assert_eq!(batch["metadata"], given);
+    let id = batch["id"].as_str().unwrap();
+    let none: Value = submit(&base, Value::Null).await.json().await.unwrap();
+    assert!(none["metadata"].is_null() && none.get("metadata").is_some());
+
+    let many: std::collections::BTreeMap<_, _> = (0..17).map(|i| (i.to_string(), "")).collect();
+    for refused in [
+        serde_json::json!(many),
+        serde_json::json!({"k".repeat(65): ""}),
+        serde_json::json!({"k": "v".repeat(513)}),
+        serde_json::json!({"k": 1}),
+    ] {
+        let response = submit(&base, refused).await;
+        assert_eq!(response.status(), 400);
+    }
+    let most = serde_json::json!({"é".repeat(64): "é".repeat(512)});
+    assert_eq!(submit(&base, most).await.status(), 200);
+
+    server.shutdown();
+    let server = serve_batch(config(dir.clone(), None)).expect("re-serve");
+    let base = server.base_url();
+    let batch = get_json(&client, format!("{base}/v1/batches/{id}")).await;
+    assert_eq!(batch["metadata"], given, "after a restart");
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A server started on a batch of `n` slow items that an earlier one left unfinished, `age`
+/// seconds after it was created with a window of one minute. With the batch's URL, and how
+/// many results it had.
+async fn serve_aged(name: &str, n: usize, age: i64, enforce: bool) -> (BatchServer, String, u64) {
+    let (dir, id, had) = aged(name, n, age).await;
+    let server = serve_batch(BatchConfig {
+        enforce_completion_window: enforce,
+        ..slow_config(dir)
+    })
+    .expect("re-serve");
+    let url = format!("{}/v1/batches/{id}", server.base_url());
+    (server, url, had)
+}
+
+/// The batch of [`serve_aged`], before the second server. Its data dir and its id.
+async fn aged(name: &str, n: usize, age: i64) -> (std::path::PathBuf, String, u64) {
+    let dir = tmp_dir(name);
+    let client = reqwest::Client::new();
+    let server = serve_batch(slow_config(dir.clone())).expect("serve");
+    let base = server.base_url();
+    let lines: Vec<String> = (0..n).map(|i| input_line(&format!("r{i}"))).collect();
+    let input = upload(&client, &base, lines.join("\n")).await;
+    let id = create(&client, &base, &input).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    server.shutdown();
+
+    let batch = dir.join("batches").join(&id);
+    let had = std::fs::read_to_string(batch.join("out.jsonl")).unwrap_or_default();
+    let path = batch.join("batch.json");
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record["status"], "in_progress");
+    record["completion_window"] = "1m".into();
+    record["created_at"] = (forge_core::now_ms() - age * 1000).into();
+    std::fs::write(&path, record.to_string()).unwrap();
+    (dir, id, had.lines().count() as u64)
+}
+
+async fn ended(url: &str) -> Value {
+    let client = reqwest::Client::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let batch = get_json(&client, url.to_string()).await;
+        if batch["status"] != "in_progress" {
+            return batch;
+        }
+        assert!(Instant::now() < deadline, "still running: {batch}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn lines_of(base: &str, file: &Value) -> Vec<Value> {
+    let url = format!("{base}/v1/files/{}/content", file.as_str().unwrap());
+    let text = reqwest::get(url).await.unwrap().text().await.unwrap();
+    text.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_batch_that_runs_out_of_time_expires_and_keeps_what_it_finished() {
+    let (server, url, had) = serve_aged("expires", 60, 54, true).await;
+    let base = server.base_url();
+    let batch = ended(&url).await;
+    assert_eq!(batch["status"], "expired", "{batch}");
+    let late = batch["expired_at"].as_i64().unwrap() - batch["expires_at"].as_i64().unwrap();
+    // Not before, and not much after. How much is up to how busy the machine is.
+    assert!((0..=10).contains(&late), "{batch}");
+    assert!(batch["completed_at"].is_null());
+    assert!(batch["projection"].is_null());
+
+    // Every item is in one of the files, once.
+    let done = lines_of(&base, &batch["output_file_id"]).await;
+    let dead = lines_of(&base, &batch["error_file_id"]).await;
+    assert!(done.len() as u64 > had, "it ran until then: {batch}");
+    assert_eq!(batch["request_counts"]["completed"], done.len());
+    assert_eq!(batch["request_counts"]["failed"], dead.len());
+    let ids = done.iter().chain(&dead).map(|l| l["custom_id"].to_string());
+    let ids: std::collections::BTreeSet<String> = ids.collect();
+    assert_eq!((ids.len(), done.len() + dead.len()), (60, 60));
+    for line in &dead {
+        assert_eq!(line["error"]["code"], "batch_expired");
+        assert!(line["response"].is_null());
+    }
+    let metrics = reqwest::get(format!("{base}/metrics")).await.unwrap();
+    let metrics = metrics.text().await.unwrap();
+    assert!(metrics.contains("forge_batches{status=\"expired\"} 1"));
+    assert!(metrics.contains("forge_batches_expired_total 1"));
+    server.shutdown();
+    tmp_dir("expires");
+}
+
+#[tokio::test]
+async fn a_batch_that_was_due_while_the_server_was_down_does_not_run_again() {
+    let (server, url, had) = serve_aged("due", 40, 3600, true).await;
+    let batch = ended(&url).await;
+    assert_eq!(batch["status"], "expired");
+    assert_eq!(batch["request_counts"]["completed"], had);
+    assert_eq!(batch["request_counts"]["failed"], 40 - had);
+    server.shutdown();
+    tmp_dir("due");
+}
+
+/// The server is killed when every line is written and the batch has not ended yet, and is
+/// started again without the flag. The batch is not `completed` with expired requests in it.
+#[tokio::test]
+async fn a_batch_that_began_to_expire_does_so_whatever_the_next_start_enforces() {
+    let (server, url, had) = serve_aged("begun", 40, 3600, true).await;
+    assert_eq!(ended(&url).await["status"], "expired");
+    server.shutdown();
+    let id = url.rsplit('/').next().unwrap();
+    let dir = std::env::temp_dir().join(format!("forge-batch-test-{}-begun", std::process::id()));
+    let path = dir.join("batches").join(id).join("batch.json");
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["status"] = "in_progress".into();
+    for unset in ["expired_at", "output_file_id", "error_file_id"] {
+        assert!(!record[unset].is_null(), "{record}");
+        record[unset] = Value::Null;
+    }
+    std::fs::write(&path, record.to_string()).unwrap();
+
+    let server = serve_batch(slow_config(dir)).expect("serve without the flag");
+    let batch = ended(&format!("{}/v1/batches/{id}", server.base_url())).await;
+    assert_eq!(batch["status"], "expired");
+    assert!(batch["expired_at"].is_i64() && batch["completed_at"].is_null());
+    assert_eq!(batch["request_counts"]["failed"], 40 - had);
+    server.shutdown();
+    tmp_dir("begun");
+}
+
+#[tokio::test]
+async fn a_late_batch_goes_on_running_unless_the_window_is_enforced() {
+    let (server, url, _) = serve_aged("late", 8, 3600, false).await;
+    let batch = ended(&url).await;
+    assert_eq!(batch["status"], "completed");
+    assert!(batch["expired_at"].is_null());
+    assert_eq!(batch["request_counts"]["completed"], 8);
+    server.shutdown();
+    tmp_dir("late");
+}
+
+/// The disk is full, say, when a batch runs out of time. It is not `failed` for that, which
+/// would leave its results without a file: it expires once they can be written.
+#[tokio::test]
+async fn a_batch_that_cannot_be_expired_yet_is_expired_later() {
+    let (dir, id, had) = aged("later", 40, 3600).await;
+    let results = dir.join("batches").join(&id).join("out.jsonl");
+    let aside = results.with_extension("aside");
+    std::fs::rename(&results, &aside).unwrap();
+    std::fs::create_dir(&results).unwrap(); // no reading that, or writing to it
+    let server = serve_batch(BatchConfig {
+        enforce_completion_window: true,
+        ..slow_config(dir)
+    })
+    .expect("re-serve");
+    let url = format!("{}/v1/batches/{id}", server.base_url());
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let batch = get_json(&reqwest::Client::new(), url.clone()).await;
+    assert_eq!(batch["status"], "in_progress", "{batch}");
+
+    std::fs::remove_dir(&results).unwrap();
+    std::fs::rename(&aside, &results).unwrap();
+    let batch = ended(&url).await;
+    assert_eq!(batch["status"], "expired");
+    assert_eq!(batch["request_counts"]["completed"], had);
+    assert_eq!(batch["request_counts"]["failed"], 40 - had);
+    server.shutdown();
+    tmp_dir("later");
+}
+
+/// The server's answer to a batch with these fields, and its status.
+async fn ask(base: &str, input: &str, fields: Value) -> (u16, Value) {
+    let mut body = serde_json::json!({
+        "input_file_id": input, "endpoint": "/v1/chat/completions",
+    });
+    let fields = fields.as_object().unwrap().clone();
+    body.as_object_mut().unwrap().extend(fields);
+    let url = format!("{base}/v1/batches");
+    let answer = reqwest::Client::new().post(url).json(&body).send().await;
+    let answer = answer.unwrap();
+    (answer.status().as_u16(), answer.json().await.unwrap())
+}
+
+/// What a client asks for and will not get is refused when it asks. Let through, a misspelled
+/// zone would send the batch anywhere, and a window that cannot be read would never pass.
+#[tokio::test]
+async fn a_batch_that_asks_for_what_forge_does_not_know_is_refused() {
+    use serde_json::json;
+    let dir = tmp_dir("terms");
+    let server = serve_batch(BatchConfig {
+        enforce_completion_window: true,
+        ..config(dir.clone(), None)
+    })
+    .expect("serve");
+    let base = server.base_url();
+    let input = upload(&reqwest::Client::new(), &base, input_line("a")).await;
+    for (fields, names) in [
+        (json!({"metadata": {"forge_priority": "urgent"}}), "urgent"),
+        (json!({"metadata": {"forge_zones": "eu"}}), "forge_zone`"),
+        (json!({"metadata": {"forge_zone": "eu"}}), "none of them"),
+        (json!({"completion_window": "soon"}), "24h"),
+        (json!({"completion_window": "0h"}), "24h"),
+    ] {
+        let (status, answer) = ask(&base, &input, fields.clone()).await;
+        assert_eq!(status, 400, "{fields}: {answer}");
+        let why = answer["error"]["message"].as_str().unwrap();
+        assert!(why.contains(names), "{fields}: {why}");
+    }
+    let list = get_json(&reqwest::Client::new(), format!("{base}/v1/batches")).await;
+    assert_eq!(list["data"].as_array().unwrap().len(), 0);
+    let metadata = json!({"forge_priority": "high", "team": "search"});
+    let (status, batch) = ask(&base, &input, json!({ "metadata": metadata })).await;
+    assert_eq!((status, &batch["metadata"]), (200, &metadata));
+    server.shutdown();
+
+    // Without enforcement the window is only passed on, as it always was.
+    let server = serve_batch(config(dir.clone(), None)).expect("serve");
+    let window = json!({"completion_window": "soon"});
+    let (status, batch) = ask(&server.base_url(), &input, window).await;
+    assert_eq!((status, &batch["expires_at"]), (200, &Value::Null));
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A disk error at the start says nothing of the batch, which may not have ended. Neither it
+/// nor any input, which it may need, is a leftover.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_that_could_not_be_read_is_not_deleted() {
+    let dir = tmp_dir("retention-unread");
+    let client = reqwest::Client::new();
+    let server = serve_batch(config(dir.clone(), None)).expect("serve");
+    let input = upload(&client, &server.base_url(), input_line("a")).await;
+    server.shutdown();
+
+    let batch = dir.join("batches").join("batch-unread");
+    // As good as a file that gives an error when it is read, also for root.
+    std::fs::create_dir_all(batch.join("batch.json")).unwrap();
+    std::fs::write(batch.join("ckpt.db"), "x").unwrap();
+    // Nothing has touched any of it for longer than it is kept.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let server = serve_batch(BatchConfig {
+        retention: Some(Duration::from_secs(1)),
+        ..config(dir.clone(), None)
+    })
+    .expect("re-serve");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(batch.join("ckpt.db").exists());
+    let url = |s: &forge_batch::BatchServer| format!("{}/v1/files/{input}", s.base_url());
+    let answer = client.get(url(&server)).send().await.unwrap();
+    assert_eq!(answer.status(), 200);
+    server.shutdown();
+
+    // Something else that cannot be read is no reason to keep anything.
+    std::fs::rename(&batch, dir.join("batches").join("lost+found")).unwrap();
+    let server = serve_batch(BatchConfig {
+        retention: Some(Duration::from_secs(1)),
+        ..config(dir.clone(), None)
+    })
+    .expect("re-serve");
+    let answer = client.get(url(&server)).send().await.unwrap();
+    assert_eq!(answer.status(), 404);
+    assert!(dir.join("batches/lost+found/ckpt.db").exists());
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Everything that is or was somebody's prompt or answer goes, and what is still needed
+/// stays.
+#[tokio::test]
+async fn what_is_past_its_retention_is_deleted() {
+    let dir = tmp_dir("retention");
+    let client = reqwest::Client::new();
+    let server = serve_batch(slow_config(dir.clone())).expect("serve");
+    let base = server.base_url();
+    let lines = |n: usize| {
+        let lines: Vec<String> = (0..n).map(|i| input_line(&format!("r{i}"))).collect();
+        lines.join("\n")
+    };
+    let used = upload(&client, &base, lines(2)).await;
+    let old = create(&client, &base, &used).await;
+    let batch = ended(&format!("{base}/v1/batches/{old}")).await;
+    let output = batch["output_file_id"].as_str().unwrap().to_string();
+    let unused = upload(&client, &base, lines(1)).await;
+    // One whose batch runs on, and is older than anything is kept.
+    let needed = upload(&client, &base, lines(100)).await;
+    let running = create(&client, &base, &needed).await;
+    server.shutdown();
+
+    // An hour ago, all of it. With a file and a batch that no record names.
+    let registry = dir.join("files.json");
+    let text = std::fs::read_to_string(&registry).unwrap();
+    let mut files: Value = serde_json::from_str(&text).unwrap();
+    for file in files.as_object_mut().unwrap().values_mut() {
+        file["created_at"] = (file["created_at"].as_i64().unwrap() - 3_600_000).into();
+    }
+    std::fs::write(&registry, files.to_string()).unwrap();
+    for id in [&old, &running] {
+        let path = dir.join("batches").join(id).join("batch.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut record: Value = serde_json::from_str(&text).unwrap();
+        for at in ["created_at", "completed_at"] {
+            if let Some(ms) = record[at].as_i64() {
+                record[at] = (ms - 3_600_000).into();
+            }
+        }
+        std::fs::write(&path, record.to_string()).unwrap();
+    }
+    let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    let lost_file = dir.join("files").join("file-lost.jsonl");
+    let lost_batch = dir.join("batches").join("batch-lost");
+    std::fs::create_dir(&lost_batch).unwrap();
+    for (path, old) in [
+        (lost_file.clone(), true),
+        (lost_batch.join("ckpt.db"), true),
+        (dir.join("files").join("file-new.jsonl"), false),
+        (dir.join("files").join("notes.txt"), true),
+    ] {
+        std::fs::write(&path, "x").unwrap();
+        if old {
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(hour_ago).unwrap();
+        }
+    }
+    let batch_dir = std::fs::File::open(&lost_batch).unwrap();
+    batch_dir.set_modified(hour_ago).unwrap();
+
+    let server = serve_batch(BatchConfig {
+        retention: Some(Duration::from_secs(60)),
+        ..slow_config(dir.clone())
+    })
+    .expect("re-serve");
+    let base = server.base_url();
+    // Gone before the first request.
+    for gone in [
+        format!("batches/{old}"),
+        format!("batches/{old}/results"),
+        format!("files/{used}"),
+        format!("files/{unused}/content"),
+        format!("files/{output}/content"),
+    ] {
+        let answer = client.get(format!("{base}/v1/{gone}")).send().await;
+        assert_eq!(answer.unwrap().status(), 404, "{gone}");
+    }
+    let names = |sub: &str| {
+        let entries = std::fs::read_dir(dir.join(sub)).unwrap();
+        let names = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
+        names.collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(names("batches"), [running.clone()].into());
+    let kept = [
+        format!("{needed}.jsonl"),
+        "file-new.jsonl".into(),
+        "notes.txt".into(),
+    ];
+    assert_eq!(names("files"), kept.into());
+    let status = get_json(&client, format!("{base}/v1/batches/{running}")).await;
+    assert_eq!(status["status"], "in_progress");
+    server.shutdown();
+
+    // And while the server runs, not only when it starts.
+    let server = serve_batch(BatchConfig {
+        retention: Some(Duration::from_secs(1)),
+        ..config(dir.clone(), None)
+    })
+    .expect("serve");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !names("batches").is_empty() || names("files") != ["notes.txt".to_string()].into() {
+        assert!(Instant::now() < deadline, "{:?}", names("files"));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     server.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

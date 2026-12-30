@@ -176,6 +176,7 @@ impl Worker for FastWorker {
                 ..Default::default()
             },
             worker_id: "fast".into(),
+            zone: None,
             latency_ms: 0,
             attempt: item.attempts,
             completed_at: 0,

@@ -23,18 +23,23 @@ pub mod build;
 mod cost;
 mod error;
 mod failure;
+mod models;
 pub mod obs;
+mod reserve;
 mod retry;
 mod run;
 mod state;
 mod traits;
 mod types;
 mod validate;
+mod window;
+mod zone;
 
 pub use build::{identity as build_identity, init_logging, LogFormat};
 pub use cost::{compute_cost, CostInputs, CostReport, UsageSplit, UsageTotals};
 pub use error::ForgeError;
 pub use failure::{classify_failure, FailureKind};
+pub use models::ModelList;
 pub use obs::{
     accept_request_id, current_request_id, internal_error_body, mint_request_id, scope_request_id,
 };
@@ -48,6 +53,8 @@ pub use types::{
     MAX_ITEM_URL_LEN,
 };
 pub use validate::ResponseCheck;
+pub use window::window_secs;
+pub use zone::{check_zones, in_zones, keep_to_zones, parse_zones};
 
 /// Wall-clock epoch milliseconds. Used for `leased_until` / `completed_at`.
 pub fn now_ms() -> i64 {

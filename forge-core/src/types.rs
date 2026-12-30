@@ -237,6 +237,19 @@ pub struct WorkerSpec {
     /// request without one is 0). The engine has to be started with priority scheduling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_priority: Option<i32>,
+    /// Where it runs, in the operator's own words. A job that is pinned to a zone is given
+    /// only the workers that carry its name, and each result says which one it came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    /// It takes only what the other workers will not finish in time. See
+    /// [`BatchRun::with_deadline`](crate::BatchRun::with_deadline).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reserve: bool,
+    /// What may be sent to it in one day, by UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_requests: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_tokens: Option<u64>,
 }
 
 /// The most requests [`WorkerSpec::auto_concurrency`] will put in one engine.
@@ -262,6 +275,10 @@ impl WorkerSpec {
             auto_concurrency: false,
             yield_floor: None,
             engine_priority: None,
+            zone: None,
+            reserve: false,
+            daily_requests: None,
+            daily_tokens: None,
         }
     }
 
@@ -289,6 +306,30 @@ impl WorkerSpec {
     /// Put this `priority` on requests to a vLLM engine.
     pub fn engine_priority(mut self, priority: i32) -> Self {
         self.engine_priority = Some(priority);
+        self
+    }
+
+    /// Say where it runs.
+    pub fn zone(mut self, zone: impl Into<String>) -> Self {
+        self.zone = Some(zone.into());
+        self
+    }
+
+    /// Keep it for what the other workers will not finish in time.
+    pub fn reserve(mut self) -> Self {
+        self.reserve = true;
+        self
+    }
+
+    /// Send it no more than this many requests a day, retries included.
+    pub fn daily_requests(mut self, requests: u64) -> Self {
+        self.daily_requests = Some(requests);
+        self
+    }
+
+    /// Send it nothing more once a day's answers have used this many tokens.
+    pub fn daily_tokens(mut self, tokens: u64) -> Self {
+        self.daily_tokens = Some(tokens);
         self
     }
 
@@ -491,6 +532,9 @@ pub struct ItemResult {
     pub error: Option<ItemError>,
     pub usage: TokenUsage,
     pub worker_id: String,
+    /// The zone of that worker, if it has one. Filled in by the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
     pub latency_ms: u64,
     pub attempt: u32,
     pub completed_at: i64,
@@ -508,6 +552,7 @@ impl ItemResult {
             }),
             usage: TokenUsage::default(),
             worker_id: worker_id.into(),
+            zone: None,
             latency_ms: 0,
             attempt: item.attempts,
             completed_at: crate::now_ms(),

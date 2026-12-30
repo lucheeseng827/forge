@@ -23,10 +23,13 @@ BASE_MS = float(sys.argv[3])
 QUEUE_FACTOR = float(sys.argv[4]) if len(sys.argv) > 4 else 3.0
 # Bind loopback by default; multi-node benches set ENGINE_SIM_HOST=0.0.0.0.
 HOST = os.environ.get("ENGINE_SIM_HOST", "127.0.0.1")
+# The models it serves, comma-separated. Set, it lists them at /v1/models and answers 404
+# to any other, as vLLM does. Unset, it takes any name.
+MODELS = [m for m in os.environ.get("ENGINE_SIM_MODELS", "").split(",") if m]
 
 slots = threading.Semaphore(CAP)
 lock = threading.Lock()
-stats = {"served": 0, "rejected_429": 0, "running": 0, "waiting": 0, "peak_wait": 0}
+stats = {"served": 0, "rejected_429": 0, "refused_404": 0, "running": 0, "waiting": 0, "peak_wait": 0}
 
 
 class H(BaseHTTPRequestHandler):
@@ -50,6 +53,10 @@ class H(BaseHTTPRequestHandler):
                 body = json.dumps(stats).encode()
             self._reply(200, body)
             return
+        if self.path == "/v1/models" and MODELS:
+            data = [{"id": m, "object": "model", "owned_by": "vllm"} for m in MODELS]
+            self._reply(200, json.dumps({"object": "list", "data": data}).encode())
+            return
         # /health (+ pseudo /metrics with vLLM's two queue gauges)
         if self.path == "/metrics":
             with lock:
@@ -65,7 +72,15 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         n = int(self.headers.get("content-length", 0))
-        _ = self.rfile.read(n)
+        sent = self.rfile.read(n)
+        if MODELS:
+            model = json.loads(sent).get("model")
+            if model and model not in MODELS:
+                with lock:
+                    stats["refused_404"] += 1
+                why = {"message": f"The model `{model}` does not exist.", "type": "NotFoundError", "code": 404}
+                self._reply(404, json.dumps({"error": why}).encode())
+                return
 
         with lock:
             if stats["waiting"] >= CAP * QUEUE_FACTOR:

@@ -551,6 +551,7 @@ where
                 error: None,
                 usage: from_wire_usage(usage),
                 worker_id: post.worker_id.clone(),
+                zone: None,
                 latency_ms: *latency_ms,
                 attempt: post.lease_generation as u32,
                 completed_at: now_ms(),
@@ -570,6 +571,7 @@ where
                 }),
                 usage: Default::default(),
                 worker_id: post.worker_id.clone(),
+                zone: None,
                 latency_ms: 0,
                 attempt: post.lease_generation as u32,
                 completed_at: now_ms(),
@@ -715,6 +717,7 @@ mod tests {
                     ..Default::default()
                 },
                 worker_id: "gpu1".into(),
+                zone: None,
                 latency_ms: 5,
                 attempt: 1,
                 completed_at: 0,

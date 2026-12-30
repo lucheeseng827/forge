@@ -47,7 +47,7 @@ Placement rules:
 
 ## State & backup
 
-**The checkpoint IS the run.** Everything needed to resume lives in three sibling
+**The checkpoint IS the run.** Everything needed to resume lives in these sibling
 artifacts (formats in [CONFIG.md §state](./CONFIG.md#state--data-formats)):
 
 | what | where | why it matters |
@@ -55,6 +55,7 @@ artifacts (formats in [CONFIG.md §state](./CONFIG.md#state--data-formats)):
 | Lease queue + job metadata | `--checkpoint` (SQLite WAL: `state.db` + `state.db-wal` + `state.db-shm`) | item states (`Pending/Leased/Done/DeadLetter`), attempts, the recorded output path `resume` uses |
 | Results + dead-letters | `<out>`, `<out>.dead.jsonl` | the run's only copy of its output, and the emitted-id set that keeps a re-emit idempotent is **rebuilt by scanning these files**. This is the one loss `resume` cannot repair: a row already `Done` in the checkpoint is never leased again, so resume does **not** regenerate the missing result — it reports the job complete with the output gone. Restore from backup; failing that, the only way back is to feed those `custom_id`s in as a fresh input and pay for them again. Losing the *checkpoint* instead **is** recoverable: `forge rebuild` reconstructs it from these (see below) |
 | Reject sidecar | `<out>.reject.jsonl` (`<checkpoint>.reject.jsonl` when `--out` is an object-store URL) | malformed input lines preserved for repair (not needed for resume) |
+| Daily budgets | `<checkpoint>.budgets.json` | only with [`;daily-requests` or `;daily-tokens`](./CONFIG.md#where-the-work-goes-zones-a-reserve-and-daily-budgets). Without it the day begins again, and today's budget can be spent once more |
 
 Backup procedure (crash-consistent):
 
@@ -63,6 +64,8 @@ Backup procedure (crash-consistent):
 # While the run is live: snapshot the queue with SQLite's own backup, then copy the JSONLs.
 sqlite3 .forge/state.db ".backup .forge/state.backup.db"
 cp results.jsonl results.jsonl.dead.jsonl backups/
+# If a worker has a daily budget. It is replaced whole, so it can be copied at any time.
+cp .forge/state.db.budgets.json backups/
 ```
 
 Restore = put the files back and `forge resume --checkpoint …`. Because writes are
@@ -141,6 +144,9 @@ Three constraints worth knowing before you type the command:
 - The safest upgrade unit is a *run*: complete → `forge verify` → upgrade → next run.
 - Mid-run rollback to the same version that created the checkpoint is always fine
   (that's just a resume).
+- **Finish or cancel what is pinned to a zone before you go back to a version before 0.5.0.**
+  Those do not know zones, in a checkpoint or in the data dir of `serve-batch`. They would
+  take up the work where it stopped and give it to any worker.
 - `forge-proto` peers tolerate older/newer fields (`usage`/`latency_ms`/`attempts`
   are `#[serde(default)]`), but keep coordinator and agents on the same minor
   version — the protocol has no version negotiation.
@@ -182,9 +188,9 @@ code is a minor change, changing an existing meaning is breaking.
 | Code | Meaning | What a pipeline should do |
 |---|---|---|
 | `0` | Complete. Every item terminal and successful. | Continue. |
-| `1` | Run-time failure (I/O, fleet, store). | Investigate. If the whole fleet was lost mid-run, nothing is quarantined: bring a worker back and `forge resume`. |
+| `1` | Run-time failure (I/O, fleet, store). | Investigate. If the whole fleet was lost mid-run, or every [daily budget](./CONFIG.md#where-the-work-goes-zones-a-reserve-and-daily-budgets) is spent, nothing is quarantined: bring a worker back, or wait for the next day (UTC), and `forge resume`. |
 | `2` | **Incomplete** — items still pending or leased. | **`forge resume`.** This is expected to succeed and is cheap. |
-| `3` | **Usage** — bad config or bad input (including a missing input file). | **Never retry.** A human must change something; a retry burns the same GPU minutes to fail identically. |
+| `3` | **Usage** — bad config or bad input (including a missing input file), or a command line that forge cannot read, such as a misspelled flag. | **Never retry.** A human must change something; a retry burns the same GPU minutes to fail identically. |
 | `4` | Complete, but some items dead-lettered. | Treat as success; alert. `forge status --json` has the failure breakdown, and dead-letters are in `<out>.dead.jsonl`. |
 
 The distinction that earns its keep is `2` vs `3`. Both are non-zero, so `set -e`
@@ -227,9 +233,69 @@ forge run … --on-complete https://hooks.example.com/forge \
 A hook can never fail the run: a webhook that times out or a command that exits
 non-zero is logged and ignored. A finished 50M-item job must not report failure
 because a notification endpoint was down. Hook targets are parsed *before* any work
-starts, so a typo is an immediate exit `3` rather than a six-hour surprise.
+starts, so a typo is an immediate exit `3` rather than a six-hour surprise. The logs name
+only the host of a URL, because the rest of it is often a secret.
 
-> **Scope note.** These are outbound only — forge reporting on its own run. They are
+### When a batch submitted to `serve-batch` ends
+
+`forge serve-batch --on-complete <URL_OR_COMMAND>` fires once for every batch that ends,
+whether it `completed`, `failed`, `expired` or was `cancelled`. The payload is the batch
+object as `GET /v1/batches/{id}` returns it, with its final counts, its file ids and the
+`metadata` it was submitted with. A batch that ends
+with some requests in its error file is `completed`; look at `request_counts.failed`.
+
+```bash
+forge serve-batch … --on-complete https://hooks.example.com/forge
+```
+
+If the URL is a secret, as a chat webhook's is, set it as `FORGE_ON_COMPLETE` in the
+environment instead, because anyone who can list processes can read a flag. With the Helm
+chart, take it from a Secret:
+
+```yaml
+serveBatch:
+  extraEnv:
+    - name: FORGE_ON_COMPLETE
+      valueFrom: { secretKeyRef: { name: forge-hook, key: url } }
+```
+
+- **Each notice is sent once.** One that your endpoint refuses is logged and not sent
+  again, and one is lost if forge is killed at that moment. If you must not miss any,
+  also list the batches from time to time.
+- **On SIGTERM the server first delivers what it still has to tell**, which takes 30
+  seconds at the most. A batch that is still running has not ended, so nothing is sent for
+  it. It goes on at the next start.
+
+### How long `serve-batch` keeps data
+
+It keeps everything until a client deletes it, and that is not all: `DELETE /v1/files/{id}`
+of an input leaves the copy that each batch made of it in its checkpoint. If data has to be
+gone after a time, say so:
+
+```bash
+forge serve-batch … --retention 30d
+```
+
+- **A batch goes that long after it ended**: its record, its results, its output and error
+  files, and its checkpoint with the prompts. The API then answers `404` for all of them. A
+  batch that has not ended is never deleted.
+- **An uploaded input goes when it is that old and no batch needs it.**
+- What a crash or a damaged record left behind in `files/` and `batches/` goes at that age
+  too. Files there with names that forge does not give are left alone.
+- **A disk error is not taken for a damaged record.** If the record of a batch cannot be read
+  when the server starts, the log says so, and neither that batch nor any input is deleted
+  until a start that can read it.
+- It is checked at the start, before anything is served, and then ten times in the period,
+  once an hour at the least. If something cannot be deleted, the log says so and it is
+  tried again.
+- Each deletion is in the log, by id.
+- **It deletes files, it does not wipe disks.** Blocks can be recovered until they are used
+  again, and snapshots and backups keep what they have. Encrypt the volume, and give the
+  backups the same period.
+- It does not go for `forge run`, whose files are yours to delete, nor for what the engines
+  or a hosted API keep.
+
+> **Scope note.** The hooks are outbound only — forge reporting on its own run. They are
 > not the inbound cron/triggers [`../README.md`](../README.md) rules out: nothing
 > here decides what runs next, and no successor edge or `depends_on` is created. The
 > dagron boundary is untouched.
@@ -265,7 +331,8 @@ INFO progress done=41320 dead=3 total=50000 in_flight=256 items_per_sec=118.4 et
 ```
 
 Silence for longer than that interval means the loop is not dispatching — check for the
-`no ready worker; waiting for the fleet` line, and see `--on-stall` for the unattended
+`no ready worker; waiting for the fleet` line, which comes once when the wait begins and says
+why if forge knows, and see `--on-stall` for the unattended
 case. Tune or disable it with `RunConfig::progress_every` when embedding.
 
 **Request ids.** Both HTTP servers put an `x-request-id` on every response and log it
@@ -379,7 +446,20 @@ worker answered `GET /health` with a 2xx inside `--ready-grace-secs`. Curl the U
 yourself; remember vLLM needs minutes to load a big model — raise
 `--ready-grace-secs` for cold engines. Mid-run it means every worker has been down that
 long. The items are all still pending; `forge resume` once one is back. A `serve-batch`
-server does not stop: a batch that has made progress stays `in_progress` and waits.
+server does not stop. A batch stays `in_progress` and waits if some of it has finished, or
+if some worker is up and what is left is for others. Otherwise it fails.
+
+**`N item(s) name a model that no worker which is up serves (…)`** — everything else is
+finished, and the workers that may serve what is left did not come back inside
+`--ready-grace-secs`. The items are pending, not failed: bring the worker back, or add one
+that serves the model, and `forge resume`. If the name is simply wrong and a worker in
+`--workers` has never answered, forge cannot tell: take the dead worker out, and the items
+fail with the engine's own 404.
+
+**`worker is given nothing: no item left names a model it serves`.** Expected in a fleet of
+different models. If the worker does serve the model, it lists it under another name:
+compare `forge fleet` with the `model` in your file, and start the engine with that
+`--served-model-name`.
 
 **`worker is down; its items go back to the queue` in the log.** A worker refused,
 dropped or stopped answering, and its health check agreed. Nothing is lost: what it held
@@ -574,7 +654,13 @@ a disclosure policy.
   untrusted network, put a proxy with timeouts in front.
 - **Data at rest is plaintext**: prompts in the checkpoint DB, responses in the
   results JSONL. Apply disk encryption / bucket policies per your data class; with
-  the `object_store` backend, bucket IAM is the control.
+  the `object_store` backend, bucket IAM is the control. `serve-batch` closes `files/` and
+  `batches/` in its data dir to other users of the machine; the group keeps the access that
+  the umask gives it. [`--retention`](#how-long-serve-batch-keeps-data) deletes old batches.
+- **Prompts go to the workers and nowhere else.** forge sends no telemetry. With
+  [`--zone`](./CONFIG.md#where-the-work-goes-zones-a-reserve-and-daily-budgets) they go
+  only to workers that you have said are in that place. A `--on-complete` or `--on-stall`
+  hook gets counts, ids and `metadata`, and no prompt or answer.
 - **Spot metadata polling** talks only to the link-local metadata service
   (`169.254.169.254`, AWS via IMDSv2 session tokens) and never provisions or
   terminates instances — there is no cloud-credential use anywhere in forge.

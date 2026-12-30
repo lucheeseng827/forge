@@ -44,18 +44,23 @@ spec:
             {{- range .Values.serveBatch.extraArgs }}
             - {{ . | quote }}
             {{- end }}
-          {{- if include "forge.apiKeySecretName" . }}
-          # Read by serve-batch from the environment (forge >= 0.3.0). For such an image
-          # it is not also rendered as `--api-key $(FORGE_API_KEY)`: an argument lands in
-          # /proc/<pid>/cmdline, where anything that can list processes on the node can
-          # read it. An older or unrecognised image tag gets the argument as well, since
-          # an image that ignores FORGE_API_KEY would otherwise serve with no key.
+          {{- if or (include "forge.apiKeySecretName" .) .Values.serveBatch.extraEnv }}
           env:
+            {{- if include "forge.apiKeySecretName" . }}
+            # Read by serve-batch from the environment (forge >= 0.3.0). For such an image
+            # it is not also rendered as `--api-key $(FORGE_API_KEY)`: an argument lands in
+            # /proc/<pid>/cmdline, where anything that can list processes on the node can
+            # read it. An older or unrecognised image tag gets the argument as well, since
+            # an image that ignores FORGE_API_KEY would otherwise serve with no key.
             - name: FORGE_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ include "forge.apiKeySecretName" . }}
                   key: {{ .Values.serveBatch.existingApiKeySecretKey }}
+            {{- end }}
+            {{- with .Values.serveBatch.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- end }}
           ports:
             - name: http

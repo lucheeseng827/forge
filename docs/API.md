@@ -178,20 +178,21 @@ lease expiry regardless; a dropped notice changes nothing (`deadline` is optiona
 
 `forge serve-batch` fronts the existing engine with the **OpenAI Batch REST API**, so
 unmodified OpenAI-SDK code runs its batch flow against forge (verified end-to-end with
-the `openai` Python SDK: `batches.create` / `batches.retrieve` / `files.content`).
+the `openai` Python SDK: `files.create` / `batches.create` / `batches.retrieve` /
+`files.content`).
 Served by the `forge-batch` crate (`tiny_http`); every route except `/v1/health` needs
 `Authorization: Bearer <api-key>` when a key is set (`FORGE_API_KEY`, or `--api-key`).
 
 | method | path | body / params | returns |
 |---|---|---|---|
 | `GET` | `/v1/health` | — (no auth) | `{status:"ok", service, build:{version, git_sha, target}, uptime_secs}`. No batch count: that lives behind the key on `/metrics`. |
-| `GET` | `/metrics` | bearer | Prometheus text exposition (`text/plain; version=0.0.4`): `forge_batches{status}` / `forge_batches_late` / `forge_batch_items{state}` / `forge_files` gauges, plus monotonic `*_total` counters (batches created/completed/cancelled/failed, files uploaded, HTTP requests/errors) so `rate()` works. Behind the key, unlike `/v1/health`: it carries per-status batch and item counts, not just liveness. |
-| `POST` | `/v1/files` | raw JSONL body (`purpose=batch`) | File object `{id:"file-…", object:"file", bytes, created_at, filename, purpose}` |
+| `GET` | `/metrics` | bearer | Prometheus text exposition (`text/plain; version=0.0.4`): `forge_batches{status}` / `forge_batches_late` / `forge_batch_items{state}` / `forge_files` gauges, plus monotonic `*_total` counters (batches created/completed/cancelled/failed/expired, files uploaded, HTTP requests/errors) so `rate()` works. Behind the key, unlike `/v1/health`: it carries per-status batch and item counts, not just liveness. |
+| `POST` | `/v1/files` | a form with the JSONL as `file`, or the JSONL itself. See *Uploads* | File object `{id:"file-…", object:"file", bytes, created_at, filename, purpose}` |
 | `GET` | `/v1/files` | `?purpose=batch\|batch_output\|batch_error`, `?after=<file id>`, `?limit=<n>` (all optional) | `{object:"list", data:[File…], first_id, last_id, has_more}`, newest first. See *Lists*. |
 | `GET` | `/v1/files/{id}` | — | the File object |
 | `GET` | `/v1/files/{id}/content` | — | input file → bytes as-is; **output** file → one OpenAI batch-output line per result (see below) |
 | `DELETE` | `/v1/files/{id}` | — | `{id, object:"file", deleted:true}`. Removes the record **and** the bytes. Deleting a batch's output or error file also removes the raw results it was built from, and `/results` stops serving them even if a crash or a failed unlink leaves their bytes behind (the next startup removes those). **`409`** while the file is the input of an `in_progress` batch: a restart re-reads that input to resume the batch. Cancel it or let it finish first. |
-| `POST` | `/v1/batches` | `{input_file_id, endpoint, completion_window:"24h"}` | Batch object, `status:"in_progress"` — starts the fan-out across the server's fleet |
+| `POST` | `/v1/batches` | `{input_file_id, endpoint, completion_window:"24h", metadata}`, the last two optional | Batch object, `status:"in_progress"` — starts the fan-out across the server's fleet |
 | `GET` | `/v1/batches/{id}` | — | Batch object; `request_counts` + `status` read live from the queue; `output_file_id`/`error_file_id` set on completion |
 | `GET` | `/v1/batches` | `?after=<batch id>`, `?limit=<n>` (optional) | `{object:"list", data:[Batch…], first_id, last_id, has_more}`, newest first. See *Lists*. |
 | `POST` | `/v1/batches/{id}/cancel` | — | Batch object, `status:"cancelling"`. It turns `cancelled` once the run has stopped and its last results have landed, usually within a few hundred ms. A batch that is not `in_progress` is returned unchanged. |
@@ -199,15 +200,46 @@ Served by the `forge-batch` crate (`tiny_http`); every route except `/v1/health`
 
 **Batch object**: `{id:"batch-…", object:"batch", endpoint, input_file_id,
 completion_window, status, output_file_id, error_file_id, created_at, in_progress_at,
-completed_at, cancelled_at, expires_at, request_counts:{total, completed, failed},
-projection}`. Times are Unix **seconds**, as OpenAI's are. `status` is
+completed_at, cancelled_at, expires_at, expired_at,
+request_counts:{total, completed, failed}, metadata, projection}`. Times are Unix **seconds**, as OpenAI's are. `status` is
 `in_progress` until the queue drains, then `completed` (`request_counts` comes straight
 from queue counts — never double-tracked). A cancel goes `cancelling` → `cancelled`; a
-run that cannot proceed ends `failed`.
+run that cannot proceed ends `failed`. To be told when a batch ends instead of polling for
+it, start the server with
+[`--on-complete`](./OPERATIONS.md#when-a-batch-submitted-to-serve-batch-ends).
+
+`metadata` is yours: up to 16 pairs of strings, with keys of up to 64 characters and values
+of up to 512. It comes back wherever the batch does, the `--on-complete` payload included.
+Only keys that begin with `forge_` mean something here:
+
+| key | value | what it does |
+|---|---|---|
+| `forge_priority` | `high`, `normal` (as without it) or `low` | How much of the fleet the batch gets while others want it too |
+| `forge_zone` | a zone, or several with commas | Where the batch may run |
+
+Any other key with that prefix, and any other value, is a `400`: a zone that was misspelled
+would otherwise send the batch anywhere.
+
+**Priority.** Batches that want the same endpoint share its time: a `high` one gets ten times
+what a `normal` one gets, and that one ten times what a `low` one gets. So an urgent batch
+goes ahead at once, also of one that has been running for hours, and the other goes on
+slowly instead of stopping. What a batch does not use goes to the others. A request that is
+in the engine is never interrupted, so with long generations the change takes as long as one
+of them.
+
+**Zone.** The batch goes only to workers whose entry in `--workers` says that they are in one
+of its zones, also when those are down and others are idle. A batch that names none goes
+where the server's `--zone` says, or anywhere. A zone without a worker is a `400` that lists
+the ones there are. If the server is started again without a worker in the zone, the batch
+waits, and an error in the log says why. See
+[Where the work goes](./CONFIG.md#where-the-work-goes-zones-a-reserve-and-daily-budgets).
 
 **When it will finish.** `expires_at` is `created_at` plus `completion_window` (`24h`, or
-any whole number of `m`, `h` or `d` above zero; `null` for anything else). It is **reported, not
-enforced**: a batch that passes it goes on running. `projection` is a forge extension,
+any whole number of `m`, `h` or `d` above zero; `null` for anything else). A batch that
+passes it **goes on running**, unless the server was started with
+[`--enforce-completion-window`](./CONFIG.md#forge-serve-batch). A
+[reserve](./CONFIG.md#where-the-work-goes-zones-a-reserve-and-daily-budgets) is given, before
+that time, what the other workers would not finish by then. `projection` is a forge extension,
 present while the batch is `in_progress` and `null` otherwise:
 
 - `requests_per_sec`: how fast it has gone over the last five minutes at most.
@@ -218,6 +250,36 @@ present while the batch is `in_progress` and `null` otherwise:
 Each is `null` until it can be told, which takes a few seconds and at least one finished
 request. To alert on it, watch the `forge_batches_late` gauge on `/metrics`.
 
+**When it runs out of time.** With `--enforce-completion-window`, a batch that is not done
+at `expires_at` is stopped and ends as `expired`, as it does at OpenAI. The results it has
+are its output file. Every request it did not finish gets a line in the error file, with
+`"code": "batch_expired"`, and counts as `failed`, so the two files hold each `custom_id`
+once. Closing the batch takes a moment when a lot is left, and until then it is
+`in_progress`. A batch whose window passed while the server was down expires at the next
+start, without running first. One that was being closed when the server stopped is closed
+at the next start, also without the flag. If it cannot be closed, because the disk is full
+for example, it stays `in_progress` and forge tries again. With the flag, a
+`completion_window` that cannot be read is a `400`.
+
+**Errors.** A refusal is
+`{"error": {"message", "type": "invalid_request_error", "param": null, "code"}}`, as
+OpenAI's are, so the SDKs show the message. `code` is `invalid_api_key` for a `401` and
+`null` otherwise. A `500` says only `internal_error`, with a `request_id` to look up in the
+server's log.
+
+**Uploads.** `POST /v1/files` takes a file in two ways, and stores the same bytes for both.
+The limit is 512 MiB per request.
+
+- **A `multipart/form-data` form**, as `files.create` and `curl -F file=@prompts.jsonl` send
+  it. The part named `file` is stored under its own `filename`. The other fields are
+  ignored: every upload is a batch input, whatever its `purpose`, and `expires_after` does
+  not delete it ([`--retention`](./OPERATIONS.md#how-long-serve-batch-keeps-data) does). A form that is cut short, or has no `file` or more than one, is a `400`
+  and nothing is stored.
+- **The JSONL as the body**, with any other `Content-Type`, as
+  `curl --data-binary @prompts.jsonl` sends it. It is called `batch.jsonl`.
+
+`?filename=<name>` names the file in both cases.
+
 **Lists.** `GET /v1/files` and `GET /v1/batches` page the way the OpenAI SDKs iterate
 them, so `for f in client.files.list()` ends. `?limit=` sets the page size (none: every
 item) and `?after=<id>` starts after that item; `has_more` says whether another page
@@ -227,7 +289,8 @@ previous page, and an empty page would end the iteration early without saying so
 
 **Output line** (`/v1/files/{output_id}/content`): `{id:"batch_req_…", custom_id,
 response:{status_code, request_id, body}, error:null}` for a done item;
-`{…, response:null, error:{…}}` for a dead-lettered one. Same `custom_id` keying as the
+`{…, response:null, error:{…}}` for a dead-lettered one. If the worker has a zone, a line
+also has `forge:{worker, zone}`, which says where the request was answered. Same `custom_id` keying as the
 CLI results file — map by id, never position.
 
 **Reading results mid-run.** The OpenAI contract only exposes results through
@@ -241,7 +304,8 @@ forge extension that serves every complete line already written:
   value the route did not hand out (one that is not on a line boundary, or is past the
   end) is a `400`.
 - **`x-forge-batch-status`** is the batch status read *before* the snapshot. **Stop when
-  it is terminal (`completed`, `cancelled` or `failed`) and a call returns no lines.**
+  it is terminal (`completed`, `expired`, `cancelled` or `failed`) and a call returns no
+  lines.**
   At that point you have every result. `cancelling` is not terminal: the run may still
   be writing.
 - One response covers at most **16 MiB** of results. Past that, keep calling with the
@@ -258,14 +322,12 @@ while :; do
   curl -sS -D h.txt -H "Authorization: Bearer $FORGE_API_KEY" \
     "http://localhost:8080/v1/batches/$BATCH/results?after=$cursor" >> partial.jsonl
   cursor=$(awk 'tolower($1)=="x-forge-next-after:"{print $2}' h.txt | tr -d '\r')
-  # …stop once x-forge-batch-status is completed/cancelled/failed and nothing new came back
+  # …stop once x-forge-batch-status is completed/expired/cancelled/failed and nothing new came back
   sleep 5
 done
 ```
 
-**Honest MVP limits** (see the `forge-batch` rustdoc): `POST /v1/files` takes the raw
-JSONL body, **not** multipart — the SDK's `files.create` (multipart) needs a raw POST
-shim; every other SDK call is native. No `metadata`. A `serve-batch` **restart re-lists batches** from disk,
+**After a restart**, `serve-batch` **re-lists batches** from disk,
 re-finalizes any that drained while it was down, **and restarts the fan-out for any left
 in flight** — the hydrate, the queue and the store are all idempotent, so a resumed batch
 completes every item exactly once. SIGTERM (not just Ctrl-C) shuts the server down
@@ -304,8 +366,8 @@ Implement any of them to swap a backend; the loop is generic (zero `dyn` dispatc
 
 | trait | contract | shipped impls |
 |---|---|---|
-| `Queue` | `enqueue` (idempotent), `lease(max, ttl)` (atomic, stamps a generation), `ack`/`dead_letter`/`release` (fenced on the generation — a stale worker can't close a re-leased item; `release` hands an item back, and defaults to leaving that to lease expiry), `reap`, `counts` — plus the defaulted ingest seek-index pair `record_shard`/`hydrated_through` (default: no-op/`None`, i.e. a re-ingest rescans; `SqliteQueue` implements both, giving `forge_shard` seek-resume) | `forge_queue::SqliteQueue` (WAL SQLite, `open`/`open_in_memory`), `forge_queue::RedbQueue` (feature `redb`, pure Rust) |
-| `Worker` | `spec()`, `is_ready()`, `probe()`, `load()` (cached queue depth or `None`), `window()` (how many items to hold right now; default the declared cap), `submit(&Item) -> ItemResult` — returns `Err` once its own retry policy is exhausted, and `ForgeError::WorkerUnavailable` when the worker failed rather than the item, which sends the item back to the queue | `forge_worker::HttpWorker` (`new`, `.with_retry(RetryPolicy)`, `.with_validation(ResponseCheck)`, `.with_rate_limit(rps)` behind feature `governor`) |
+| `Queue` | `enqueue` (idempotent), `lease(max, ttl)` (atomic, stamps a generation), `ack`/`dead_letter`/`release` (fenced on the generation — a stale worker can't close a re-leased item; `release` hands an item back, and defaults to leaving that to lease expiry), `reap`, `counts` — plus the defaulted ingest seek-index pair `record_shard`/`hydrated_through` (default: no-op/`None`, i.e. a re-ingest rescans; `SqliteQueue` implements both, giving `forge_shard` seek-resume) — and the defaulted `models`/`lease_models`, which let a run lease by the `model` an item names (default: `None`, i.e. any item to any worker; `SqliteQueue` implements them) | `forge_queue::SqliteQueue` (WAL SQLite, `open`/`open_in_memory`), `forge_queue::RedbQueue` (feature `redb`, pure Rust) |
+| `Worker` | `spec()`, `is_ready()`, `probe()`, `load()` (cached queue depth or `None`), `window()` (how many items to hold right now; default the declared cap), `models()` (what it says it serves, as a `ModelList`; default `None`, i.e. it may be given any item), `submit(&Item) -> ItemResult` — returns `Err` once its own retry policy is exhausted, and `ForgeError::WorkerUnavailable` when the worker failed rather than the item, which sends the item back to the queue | `forge_worker::HttpWorker` (`new`, `.with_retry(RetryPolicy)`, `.with_validation(ResponseCheck)`, `.with_rate_limit(rps)` behind feature `governor`) |
 | `ResultStore` | `put`/`dead_letter` — idempotent, keyed by `custom_id`; a `custom_id` is terminal exactly once across both sinks | `forge_store::JsonlStore`, `forge_store::ObjStore` (feature `object_store`), `forge_store::ParquetStore` (feature `parquet`) |
 
 ### Ingest & verify — `forge_shard`

@@ -6,6 +6,7 @@
 //! discipline that makes the lease transaction safe without row locks.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,6 +18,8 @@ pub struct SqliteQueue {
     conn: Arc<Mutex<Connection>>,
     /// Advisory `leased_by` tag so a checkpoint shows which process holds a lease.
     coordinator_id: String,
+    /// Whether [`MODEL_INDEX_SQL`] has run on this connection.
+    by_model: Arc<AtomicBool>,
 }
 
 /// The `last_error` written for a dead record whose reason the store could not
@@ -399,6 +402,7 @@ impl SqliteQueue {
         Self {
             conn: Arc::new(Mutex::new(conn)),
             coordinator_id: format!("forge-{}", std::process::id()),
+            by_model: Arc::default(),
         }
     }
 
@@ -450,33 +454,73 @@ impl SqliteQueue {
     /// that it can tell the operator what it was not given. Replaces what an earlier `run`
     /// on this checkpoint recorded.
     pub fn record_flags(&self, flags: &[String]) -> Result<(), ForgeError> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO meta (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![META_RUN_FLAGS, flags.join("\n")],
+        set_meta(
+            &self.conn.lock().unwrap(),
+            META_RUN_FLAGS,
+            &flags.join("\n"),
         )
-        .map_err(q)?;
-        Ok(())
     }
 
     /// What [`record_flags`](Self::record_flags) recorded; empty for a checkpoint from an
     /// older build.
     pub fn run_flags(&self) -> Result<Vec<String>, ForgeError> {
-        let conn = self.conn.lock().unwrap();
-        let flags: Option<String> = conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = ?1",
-                params![META_RUN_FLAGS],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(q)?;
+        let flags = self.meta(META_RUN_FLAGS)?;
         Ok(flags
             .unwrap_or_default()
             .lines()
             .map(str::to_string)
             .collect())
+    }
+
+    /// Record the zones this job has to stay in, and when it is due (epoch milliseconds), for
+    /// a `resume` to go by. Neither is changed by a `None`, or by there being no zones.
+    pub fn record_terms(&self, zones: &[String], due: Option<i64>) -> Result<(), ForgeError> {
+        let conn = self.conn.lock().unwrap();
+        if !zones.is_empty() {
+            set_meta(&conn, META_ZONES, &zones.join(","))?;
+        }
+        if let Some(due) = due {
+            set_meta(&conn, META_DUE, &due.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// The zones that [`record_terms`](Self::record_terms) recorded; empty when the job may
+    /// go anywhere.
+    pub fn job_zones(&self) -> Result<Vec<String>, ForgeError> {
+        let zones = self.meta(META_ZONES)?;
+        Ok(zones.map_or_else(Vec::new, |z| z.split(',').map(str::to_string).collect()))
+    }
+
+    /// When the job is due, as [`record_terms`](Self::record_terms) recorded it.
+    pub fn job_due(&self) -> Result<Option<i64>, ForgeError> {
+        Ok(self.meta(META_DUE)?.and_then(|due| due.parse().ok()))
+    }
+
+    /// What [`Queue::record_waiting`] recorded: the models of the items that the latest run
+    /// has nobody to give to. Without those that have no pending item by now: what was in
+    /// flight when their worker went down may have finished since.
+    pub fn waiting_models(&self) -> Result<Vec<String>, ForgeError> {
+        let recorded = self.meta(META_WAITING_MODELS)?;
+        let recorded: Vec<String> =
+            recorded.map_or(Ok(Vec::new()), |w| serde_json::from_str(&w))?;
+        let conn = self.conn.lock().unwrap();
+        let mut pending = conn.prepare(PENDING_MODEL_SQL).map_err(q)?;
+        let mut waiting = Vec::new();
+        for model in recorded {
+            if pending.exists(params![model]).map_err(q)? {
+                waiting.push(model);
+            }
+        }
+        Ok(waiting)
+    }
+
+    fn meta(&self, key: &str) -> Result<Option<String>, ForgeError> {
+        let conn = self.conn.lock().unwrap();
+        let read = "SELECT value FROM meta WHERE key = ?1";
+        conn.query_row(read, params![key], |row| row.get(0))
+            .optional()
+            .map_err(q)
     }
 
     /// The output path recorded by the original `run`, if this checkpoint has one.
@@ -634,6 +678,27 @@ impl SqliteQueue {
                 rows.collect::<rusqlite::Result<Vec<_>>>().map_err(q)
             },
         )
+        .await
+        .map_err(join_err)?
+    }
+
+    /// Up to `limit` items that are neither done nor dead, as `(custom_id, attempts)`. For
+    /// closing a job whose run has stopped: it takes no lease, so a run could have them too.
+    pub async fn unfinished(&self, limit: usize) -> Result<Vec<(String, u32)>, ForgeError> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT custom_id, attempts FROM items
+                      WHERE status IN ('pending', 'leased') LIMIT ?1",
+                )
+                .map_err(q)?;
+            let rows = stmt
+                .query_map(params![limit as i64], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(q)?;
+            rows.collect::<rusqlite::Result<_>>().map_err(q)
+        })
         .await
         .map_err(join_err)?
     }
@@ -854,6 +919,13 @@ const META_FORGE_VERSION: &str = "forge_version";
 /// The `meta` key carrying [`SqliteQueue::record_flags`].
 const META_RUN_FLAGS: &str = "run_flags";
 
+/// The `meta` key carrying [`Queue::record_waiting`], as a JSON array.
+const META_WAITING_MODELS: &str = "waiting_models";
+
+/// See [`SqliteQueue::record_terms`].
+const META_ZONES: &str = "zones";
+const META_DUE: &str = "due";
+
 /// Read the recorded schema version, refuse a newer one, and stamp an unversioned
 /// checkpoint with the current version.
 ///
@@ -905,16 +977,19 @@ fn check_and_stamp_version(conn: &Connection) -> Result<(), ForgeError> {
         None => {}
     }
 
+    set_meta(
+        conn,
+        META_SCHEMA_VERSION,
+        &CHECKPOINT_SCHEMA_VERSION.to_string(),
+    )?;
+    set_meta(conn, META_FORGE_VERSION, env!("CARGO_PKG_VERSION"))
+}
+
+fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<(), ForgeError> {
     conn.execute(
         "INSERT INTO meta (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![META_SCHEMA_VERSION, CHECKPOINT_SCHEMA_VERSION.to_string()],
-    )
-    .map_err(q)?;
-    conn.execute(
-        "INSERT INTO meta (key, value) VALUES (?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![META_FORGE_VERSION, env!("CARGO_PKG_VERSION")],
+        params![key, value],
     )
     .map_err(q)?;
     Ok(())
@@ -1064,6 +1139,55 @@ UPDATE items
 RETURNING custom_id, method, url, body, attempts, leased_until, leased_by, last_error
 ";
 
+/// The `model` an item's body names, `''` when it names none. Written out in both
+/// statements that use it, because SQLite takes an index on an expression only for the same
+/// expression.
+macro_rules! item_model {
+    () => {
+        "iif(json_type(body, '$.model') = 'text', json_extract(body, '$.model'), '')"
+    };
+}
+
+/// What makes [`LEASE_MODEL_SQL`] a seek. Keeping it costs a parse of the body whenever an
+/// item changes state, so only a job that leases by model creates it. Older builds keep it
+/// up to date without knowing of it: nothing in it is new to them.
+const MODEL_INDEX_SQL: &str = concat!(
+    "CREATE INDEX IF NOT EXISTS idx_items_model ON items(status, ",
+    item_model!(),
+    ", leased_until)"
+);
+
+const MODELS_SQL: &str = concat!(
+    "SELECT DISTINCT ",
+    item_model!(),
+    " FROM items WHERE status IN ('pending', 'leased')"
+);
+
+const PENDING_MODEL_SQL: &str = concat!(
+    "SELECT 1 FROM items WHERE status = 'pending' AND ",
+    item_model!(),
+    " = ?1 LIMIT 1"
+);
+
+/// `LEASE_SQL` for the items of one model, pending ones only: the run loop reaps expired
+/// leases into that state itself.
+const LEASE_MODEL_SQL: &str = concat!(
+    "UPDATE items
+        SET status       = 'leased',
+            leased_until = ?1,
+            leased_by    = ?2,
+            attempts     = attempts + 1
+      WHERE custom_id IN (
+            SELECT custom_id FROM items
+             WHERE status = 'pending' AND ",
+    item_model!(),
+    " = ?3
+             ORDER BY leased_until, rowid
+             LIMIT ?4
+      )
+     RETURNING custom_id, method, url, body, attempts, leased_until, leased_by, last_error"
+);
+
 type RawRow = (
     String,         // custom_id
     String,         // method
@@ -1074,6 +1198,47 @@ type RawRow = (
     Option<String>, // leased_by
     Option<String>, // last_error
 );
+
+/// Run a leasing statement and read what it leased.
+fn leased_items(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: impl rusqlite::Params,
+) -> Result<Vec<Item>, ForgeError> {
+    // RETURNING makes this a query: stepping every row is what applies the UPDATE, so we
+    // must consume the whole iterator.
+    let raw: Vec<RawRow> = stmt
+        .query_map(params, |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+            ))
+        })
+        .map_err(q)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(q)?;
+
+    let mut items = Vec::with_capacity(raw.len());
+    for (custom_id, method, url, body, attempts, leased_until, leased_by, last_error) in raw {
+        items.push(Item {
+            custom_id,
+            method,
+            url,
+            body: serde_json::from_str(&body)?,
+            status: ItemState::Leased,
+            attempts: attempts as u32,
+            leased_until,
+            leased_by,
+            last_error,
+        });
+    }
+    Ok(items)
+}
 
 impl Queue for SqliteQueue {
     async fn enqueue(&self, items: &[Item]) -> Result<u64, ForgeError> {
@@ -1118,40 +1283,62 @@ impl Queue for SqliteQueue {
         tokio::task::spawn_blocking(move || -> Result<Vec<Item>, ForgeError> {
             let conn = conn.lock().unwrap();
             let mut stmt = conn.prepare(LEASE_SQL).map_err(q)?;
-            // RETURNING makes this a query: stepping every row is what applies the
-            // UPDATE, so we must consume the whole iterator.
-            let raw: Vec<RawRow> = stmt
-                .query_map(params![leased_until, coordinator, now, limit], |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                        row.get(7)?,
-                    ))
-                })
-                .map_err(q)?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(q)?;
+            leased_items(&mut stmt, params![leased_until, coordinator, now, limit])
+        })
+        .await
+        .map_err(join_err)?
+    }
 
-            let mut items = Vec::with_capacity(raw.len());
-            for (custom_id, method, url, body, attempts, leased_until, leased_by, last_error) in raw
-            {
-                items.push(Item {
-                    custom_id,
-                    method,
-                    url,
-                    body: serde_json::from_str(&body)?,
-                    status: ItemState::Leased,
-                    attempts: attempts as u32,
-                    leased_until,
-                    leased_by,
-                    last_error,
-                });
+    async fn models(&self) -> Result<Option<Vec<String>>, ForgeError> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            let mut stmt = conn.prepare(MODELS_SQL).map_err(q)?;
+            let models = stmt
+                .query_map([], |row| row.get(0))
+                .map_err(q)?
+                .collect::<rusqlite::Result<Vec<String>>>()
+                .map_err(q)?;
+            Ok(Some(models))
+        })
+        .await
+        .map_err(join_err)?
+    }
+
+    async fn lease_models(
+        &self,
+        models: &[String],
+        limit: usize,
+        lease_for: Duration,
+    ) -> Result<Vec<Item>, ForgeError> {
+        let conn = Arc::clone(&self.conn);
+        let by_model = Arc::clone(&self.by_model);
+        let coordinator = self.coordinator_id.clone();
+        let leased_until = now_ms() + lease_for.as_millis() as i64;
+        let models = models.to_vec();
+        tokio::task::spawn_blocking(move || -> Result<Vec<Item>, ForgeError> {
+            let mut conn = conn.lock().unwrap();
+            if !by_model.load(Ordering::Relaxed) {
+                conn.execute_batch(MODEL_INDEX_SQL).map_err(q)?;
+                by_model.store(true, Ordering::Relaxed);
             }
+            // One transaction, so that an error in it leaves nothing leased to nobody.
+            let tx = conn.transaction().map_err(q)?;
+            let mut items = Vec::new();
+            {
+                let mut stmt = tx.prepare(LEASE_MODEL_SQL).map_err(q)?;
+                for model in &models {
+                    let room = (limit - items.len()) as i64;
+                    if room == 0 {
+                        break;
+                    }
+                    items.extend(leased_items(
+                        &mut stmt,
+                        params![leased_until, coordinator, model, room],
+                    )?);
+                }
+            }
+            tx.commit().map_err(q)?;
             Ok(items)
         })
         .await
@@ -1193,6 +1380,31 @@ impl Queue for SqliteQueue {
                 )
                 .map_err(q)?;
             Ok(n as u64)
+        })
+        .await
+        .map_err(join_err)?
+    }
+
+    async fn renew(&self, held: &[(String, u32)], lease_for: Duration) -> Result<(), ForgeError> {
+        let conn = Arc::clone(&self.conn);
+        let held = held.to_vec();
+        let until = now_ms() + lease_for.as_millis() as i64;
+        tokio::task::spawn_blocking(move || -> Result<(), ForgeError> {
+            let mut conn = conn.lock().unwrap();
+            let tx = conn.transaction().map_err(q)?;
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "UPDATE items SET leased_until=?3
+                         WHERE custom_id=?1 AND status='leased' AND attempts=?2",
+                    )
+                    .map_err(q)?;
+                for (custom_id, attempt) in &held {
+                    stmt.execute(params![custom_id, attempt, until])
+                        .map_err(q)?;
+                }
+            }
+            tx.commit().map_err(q)
         })
         .await
         .map_err(join_err)?
@@ -1313,6 +1525,16 @@ impl Queue for SqliteQueue {
     async fn record_progress(&self, finished: u64) -> Result<(), ForgeError> {
         self.sample_progress(finished, now_ms() - PROGRESS_WINDOW_MS)
             .await
+    }
+
+    async fn record_waiting(&self, models: &[String]) -> Result<(), ForgeError> {
+        let conn = Arc::clone(&self.conn);
+        let models = serde_json::to_string(models)?;
+        tokio::task::spawn_blocking(move || {
+            set_meta(&conn.lock().unwrap(), META_WAITING_MODELS, &models)
+        })
+        .await
+        .map_err(join_err)?
     }
 }
 
@@ -1664,6 +1886,22 @@ mod tests {
     }
 
     #[test]
+    fn a_job_keeps_the_terms_it_was_not_given_again() {
+        let q = SqliteQueue::open_in_memory().unwrap();
+        assert_eq!(
+            (q.job_zones().unwrap(), q.job_due().unwrap()),
+            (vec![], None)
+        );
+        let zones = ["eu".to_string(), "ch".to_string()];
+        q.record_terms(&zones, Some(1_800_000_000_000)).unwrap();
+        q.record_terms(&[], None).unwrap();
+        assert_eq!(q.job_zones().unwrap(), zones);
+        assert_eq!(q.job_due().unwrap(), Some(1_800_000_000_000));
+        q.record_terms(&zones[1..], None).unwrap();
+        assert_eq!(q.job_zones().unwrap(), ["ch"]);
+    }
+
+    #[test]
     fn job_metadata_roundtrip() {
         let q = SqliteQueue::open_in_memory().unwrap();
         assert_eq!(q.job_output_uri().unwrap(), None);
@@ -1754,6 +1992,106 @@ mod tests {
     /// Insertion order is the contract `--prefix-bucket` buys: it reorders the input so
     /// prefix-similar items are adjacent, which only pays off if the lease hands them
     /// out in that order.
+    fn naming(id: &str, body: serde_json::Value) -> Item {
+        Item { body, ..item(id) }
+    }
+
+    #[tokio::test]
+    async fn items_are_leased_by_the_model_they_name() {
+        let q = SqliteQueue::open_in_memory().unwrap();
+        let items = [
+            naming("z", json!({"model": "a"})),
+            naming("y", json!({"model": "b"})),
+            naming("x", json!({"model": "a"})),
+            naming("none", json!({"messages": []})),
+            naming("odd", json!({"model": 7})),
+            naming("w", json!({"model": "a"})),
+        ];
+        q.enqueue(&items).await.unwrap();
+        let mut models = q.models().await.unwrap().unwrap();
+        models.sort();
+        assert_eq!(models, ["", "a", "b"], "a model that is no text is none");
+
+        let lease = |models: &[&str], limit| {
+            let models: Vec<String> = models.iter().map(|m| m.to_string()).collect();
+            let q = &q;
+            async move {
+                let got = q
+                    .lease_models(&models, limit, Duration::from_secs(300))
+                    .await
+                    .unwrap();
+                got.iter()
+                    .map(|i| (i.custom_id.clone(), i.attempts))
+                    .collect::<Vec<_>>()
+            }
+        };
+        let ids = |list: &[&str]| -> Vec<(String, u32)> {
+            list.iter().map(|id| (id.to_string(), 1)).collect()
+        };
+        assert_eq!(lease(&["a"], 2).await, ids(&["z", "x"]), "insertion order");
+        assert_eq!(lease(&["a", "b"], 9).await, ids(&["w", "y"]));
+        assert_eq!(lease(&["a", "b"], 9).await, []);
+        assert_eq!(lease(&[""], 9).await, ids(&["none", "odd"]));
+        assert_eq!(q.counts().await.unwrap().leased, 6);
+
+        q.ack("y", 1).await.unwrap();
+        let mut models = q.models().await.unwrap().unwrap();
+        models.sort();
+        assert_eq!(models, ["", "a"], "nothing names `b` any more");
+    }
+
+    /// Without the index, or sorting what it finds, a lease reads every pending item.
+    #[tokio::test]
+    async fn leasing_by_model_is_a_seek_and_only_a_job_that_does_it_has_the_index() {
+        let q = SqliteQueue::open_in_memory().unwrap();
+        q.enqueue(&[naming("a", json!({"model": "m"}))])
+            .await
+            .unwrap();
+        let plan = |q: &SqliteQueue| -> String {
+            let conn = q.conn.lock().unwrap();
+            let sql = format!("EXPLAIN QUERY PLAN {LEASE_MODEL_SQL}");
+            let mut stmt = conn.prepare(&sql).unwrap();
+            let rows = stmt.query_map(params![0, "me", "m", 1], |r| r.get::<_, String>(3));
+            rows.unwrap()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        q.lease(1, Duration::ZERO).await.unwrap();
+        assert!(!plan(&q).contains("idx_items_model"));
+        q.lease_models(&["m".into()], 1, Duration::ZERO)
+            .await
+            .unwrap();
+        let plan = plan(&q);
+        assert!(
+            plan.contains("idx_items_model (status=? AND <expr>=?)"),
+            "{plan}"
+        );
+        assert!(!plan.contains("ORDER BY"), "{plan}");
+    }
+
+    #[tokio::test]
+    async fn what_a_run_waits_for_can_be_read_back() {
+        let q = SqliteQueue::open_in_memory().unwrap();
+        assert!(q.waiting_models().unwrap().is_empty());
+        let odd = vec!["a, b\n".to_string(), "c".to_string()];
+        q.enqueue(&[
+            naming("c", json!({"model": "c"})),
+            naming("odd", json!({"model": odd[0]})),
+        ])
+        .await
+        .unwrap();
+        q.record_waiting(&odd).await.unwrap();
+        assert_eq!(q.waiting_models().unwrap(), odd);
+
+        // In flight when its worker went down, and finished all the same.
+        let c = q.lease(1, Duration::from_secs(300)).await.unwrap();
+        assert!(q.ack(&c[0].custom_id, 1).await.unwrap());
+        assert_eq!(q.waiting_models().unwrap(), odd[..1]);
+        q.record_waiting(&[]).await.unwrap();
+        assert!(q.waiting_models().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn leases_follow_insertion_order_not_custom_id_order() {
         let q = SqliteQueue::open_in_memory().unwrap();
@@ -1877,6 +2215,22 @@ mod tests {
         // bump it again, which is how poison items eventually exhaust retries.
         let released = q.lease(2, Duration::from_secs(300)).await.unwrap();
         assert!(released.iter().all(|i| i.attempts == 2));
+    }
+
+    #[tokio::test]
+    async fn a_renewed_lease_starts_again_and_only_for_its_holder() {
+        let q = SqliteQueue::open_in_memory().unwrap();
+        q.enqueue(&[item("a"), item("b")]).await.unwrap();
+        q.lease(2, Duration::ZERO).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let held = [("a".to_string(), 1), ("b".to_string(), 7)];
+        q.renew(&held, Duration::from_secs(300)).await.unwrap();
+        assert_eq!(q.reap().await.unwrap(), 1, "b's holder has lost it");
+        let again = q.lease(2, Duration::from_secs(300)).await.unwrap();
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].custom_id, "b");
+        assert!(q.ack("a", 1).await.unwrap());
     }
 
     #[tokio::test]

@@ -7,6 +7,8 @@
 //! `in_progress_at`, …) are serialized as JSON `null` when absent — **not** omitted —
 //! exactly as the real API renders them, so a client that reads them by key is happy.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -55,7 +57,7 @@ pub struct BatchObject {
     pub input_file_id: String,
     pub completion_window: String,
     /// `validating` → `in_progress` → `completed`, or `cancelling` → `cancelled`,
-    /// or `failed`.
+    /// or `failed`, or `expired`.
     pub status: String,
     pub output_file_id: Option<String>,
     pub error_file_id: Option<String>,
@@ -63,10 +65,13 @@ pub struct BatchObject {
     pub in_progress_at: Option<i64>,
     pub completed_at: Option<i64>,
     pub cancelled_at: Option<i64>,
-    /// `created_at` plus `completion_window`. Reported and not enforced: a batch that
-    /// passes it goes on running.
+    /// `created_at` plus `completion_window`. A batch that passes it goes on running, unless
+    /// the server enforces the window.
     pub expires_at: Option<i64>,
+    pub expired_at: Option<i64>,
     pub request_counts: RequestCounts,
+    /// As the client gave it.
+    pub metadata: Option<BTreeMap<String, String>>,
     /// **forge extension**: when this batch should finish. `null` unless it is
     /// `in_progress`.
     pub projection: Option<Projection>,
@@ -109,13 +114,46 @@ impl<T> ListEnvelope<T> {
     }
 }
 
-/// The `POST /v1/batches` request body. `metadata` and any extra fields are ignored.
+/// The `POST /v1/batches` request body. Any extra fields are ignored.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateBatchRequest {
     pub input_file_id: String,
     pub endpoint: String,
     #[serde(default)]
     pub completion_window: Option<String>,
+    #[serde(default)]
+    pub metadata: Option<BTreeMap<String, String>>,
+}
+
+impl CreateBatchRequest {
+    /// OpenAI's limits on `metadata`. Every listing carries it.
+    pub(crate) fn check_metadata(&self) -> Result<(), &'static str> {
+        let Some(metadata) = &self.metadata else {
+            return Ok(());
+        };
+        if metadata.len() > 16 {
+            return Err("`metadata` can have up to 16 pairs");
+        }
+        let fits = |(k, v): (&String, &String)| k.chars().count() <= 64 && v.chars().count() <= 512;
+        if !metadata.iter().all(fits) {
+            return Err("`metadata` keys can have up to 64 characters, and values up to 512");
+        }
+        Ok(())
+    }
+}
+
+/// The body of a refusal, as the OpenAI API words it. The SDKs print this one; of any other
+/// they show the status code alone.
+pub(crate) fn error_body(code: Option<&str>, message: &str) -> String {
+    serde_json::json!({
+        "error": {
+            "message": message,
+            "type": "invalid_request_error",
+            "param": null,
+            "code": code,
+        }
+    })
+    .to_string()
 }
 
 /// One line of a batch **output** file, in the OpenAI batch-output shape. A success
@@ -128,6 +166,17 @@ pub struct OutputLine {
     pub custom_id: String,
     pub response: Option<OutputResponse>,
     pub error: Option<Value>,
+    /// **forge extension**: where the request was answered. Only for a worker that has a
+    /// zone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge: Option<Origin>,
+}
+
+/// Where the request of an [`OutputLine`] was answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    pub worker: String,
+    pub zone: String,
 }
 
 /// The `response` object nested in an [`OutputLine`].
@@ -149,6 +198,11 @@ pub fn reshape_result_line(line: &str) -> Option<OutputLine> {
     let v: Value = serde_json::from_str(line).ok()?;
     let custom_id = v.get("custom_id")?.as_str()?.to_string();
     let id = format!("batch_req_{}", rand_hex(12));
+    let text = |key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
+    let forge = text("zone").map(|zone| Origin {
+        worker: text("worker_id").unwrap_or_default(),
+        zone,
+    });
 
     if let Some(resp) = v.get("response").filter(|r| !r.is_null()) {
         let status_code = resp
@@ -172,6 +226,7 @@ pub fn reshape_result_line(line: &str) -> Option<OutputLine> {
                 body,
             }),
             error: None,
+            forge,
         })
     } else if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
         Some(OutputLine {
@@ -179,6 +234,7 @@ pub fn reshape_result_line(line: &str) -> Option<OutputLine> {
             custom_id,
             response: None,
             error: Some(err.clone()),
+            forge,
         })
     } else {
         // A result line with neither a response nor an error is malformed; surface it as
@@ -188,6 +244,7 @@ pub fn reshape_result_line(line: &str) -> Option<OutputLine> {
             custom_id,
             response: None,
             error: Some(serde_json::json!({ "message": "result had no response or error" })),
+            forge,
         })
     }
 }
@@ -213,6 +270,8 @@ mod tests {
             completed_at: None,
             cancelled_at: None,
             expires_at: None,
+            expired_at: None,
+            metadata: None,
             projection: None,
             request_counts: RequestCounts {
                 total: 3,
@@ -300,6 +359,19 @@ mod tests {
         assert!(out.response.is_none());
         let err = out.error.unwrap();
         assert_eq!(err["message"], "always 500");
+    }
+
+    #[test]
+    fn a_line_says_where_it_was_answered_if_that_is_known() {
+        let mut line = json!({
+            "custom_id": "a", "worker_id": "gpu1", "zone": "eu",
+            "response": { "status_code": 200, "body": {} }
+        });
+        let out = serde_json::to_value(reshape_result_line(&line.to_string())).unwrap();
+        assert_eq!(out["forge"], json!({"worker": "gpu1", "zone": "eu"}));
+        line.as_object_mut().unwrap().remove("zone");
+        let out = serde_json::to_value(reshape_result_line(&line.to_string())).unwrap();
+        assert!(out.get("forge").is_none(), "{out}");
     }
 
     #[test]

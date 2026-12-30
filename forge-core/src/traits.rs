@@ -4,9 +4,11 @@
 //! other embedder all reuse the same loop.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::ForgeError;
+use crate::models::ModelList;
 use crate::types::{Item, ItemResult, Shard, TerminalBatch, WorkerSpec};
 
 /// A snapshot of queue cardinalities, for `forge status` and the loop's
@@ -49,6 +51,29 @@ pub trait Queue {
     /// set `status = Leased`, `leased_until = now + lease_for`, `attempts += 1`.
     async fn lease(&self, limit: usize, lease_for: Duration) -> Result<Vec<Item>, ForgeError>;
 
+    /// The distinct `model`s named by the items not finished yet, `""` standing for an
+    /// item that names none. A run asks once, and only when a worker says what it serves.
+    ///
+    /// The default is `None`: this backend cannot say, and items are then leased to any
+    /// worker, whatever they name.
+    async fn models(&self) -> Result<Option<Vec<String>>, ForgeError> {
+        Ok(None)
+    }
+
+    /// [`lease`](Queue::lease), of `Pending` items naming one of `models` (as
+    /// [`models`](Queue::models) reports them), those of the first model first. Called only
+    /// on a backend that reports them.
+    async fn lease_models(
+        &self,
+        _models: &[String],
+        _limit: usize,
+        _lease_for: Duration,
+    ) -> Result<Vec<Item>, ForgeError> {
+        Err(ForgeError::Queue(
+            "this queue reports models but cannot lease by them".into(),
+        ))
+    }
+
     /// `Leased → Done`. Called **only after** the result is durably in the store.
     ///
     /// **Lease-fenced:** `attempt` is the lease generation returned by [`lease`]
@@ -63,6 +88,16 @@ pub trait Queue {
     /// Returns the count re-queued. This is the entire spot-survival mechanism on
     /// the coordinator side — no heartbeat needed in the OSS core.
     async fn reap(&self) -> Result<u64, ForgeError>;
+
+    /// Lease each of these for `lease_for` from now, if the caller still has it: `(custom_id,
+    /// attempt)`, fenced like [`ack`](Queue::ack). For items that wait their turn on a busy
+    /// worker, which nobody is slow with yet.
+    ///
+    /// The default does nothing. Their leases may then run out while they wait, and the
+    /// reaper gives them to someone a second time.
+    async fn renew(&self, _held: &[(String, u32)], _lease_for: Duration) -> Result<(), ForgeError> {
+        Ok(())
+    }
 
     /// `Leased → DeadLetter` once retries are exhausted, recording `error`.
     /// Lease-fenced on `attempt` exactly like [`ack`](Queue::ack); returns whether
@@ -125,6 +160,13 @@ pub trait Queue {
     async fn record_progress(&self, _finished: u64) -> Result<(), ForgeError> {
         Ok(())
     }
+
+    /// The items naming these models are waiting for a worker that is down. Replaces what
+    /// was recorded before, so that another process can tell what a run is waiting for.
+    /// Default: a no-op.
+    async fn record_waiting(&self, _models: &[String]) -> Result<(), ForgeError> {
+        Ok(())
+    }
 }
 
 /// One interchangeable, black-box, OpenAI-compatible engine endpoint. A `Worker`
@@ -138,6 +180,11 @@ pub trait Worker {
     /// dispatch loop can pick a worker without awaiting.
     fn is_ready(&self) -> bool;
 
+    /// Why it is not ready, when that is more than that it is down. For the operator.
+    fn why_not_ready(&self) -> Option<String> {
+        None
+    }
+
     /// Cached queue-depth signal for **load-aware dispatch** (ROADMAP B3): lower =
     /// less loaded, `None` = unknown. Synchronous and cached exactly like
     /// [`is_ready`](Worker::is_ready) (refreshed out-of-band by
@@ -147,6 +194,14 @@ pub trait Worker {
     /// (that would cross the dagron boundary). Default `None` keeps every existing
     /// impl source-compatible and degrades dispatch to round-robin.
     fn load(&self) -> Option<u32> {
+        None
+    }
+
+    /// The models this worker says it serves, or `None` when it has not said. Cached like
+    /// [`load`](Worker::load), and the same `Arc` until the list changes. An item that
+    /// names a model is given to a worker that serves it. Default: `None`, and the worker
+    /// is given any item.
+    fn models(&self) -> Option<Arc<ModelList>> {
         None
     }
 
@@ -176,6 +231,19 @@ pub trait Worker {
     /// [`ForgeError::WorkerUnavailable`] as soon as it knows the **endpoint** is what
     /// failed (→ the caller hands the item back to the queue).
     async fn submit(&self, item: &Item) -> Result<ItemResult, ForgeError>;
+
+    /// [`submit`](Worker::submit), calling `started` once the item has stopped waiting for a
+    /// slot: neither its lease nor its latency counts from before that. Default: at once,
+    /// which is right for a worker that has a slot for everything its
+    /// [`window`](Worker::window) lets in.
+    async fn submit_telling(
+        &self,
+        item: &Item,
+        started: &(dyn Fn() + Sync),
+    ) -> Result<ItemResult, ForgeError> {
+        started();
+        self.submit(item).await
+    }
 }
 
 /// The result sink, keyed by `custom_id`, order-independent. Writes must be

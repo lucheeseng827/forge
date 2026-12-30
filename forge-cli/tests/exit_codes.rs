@@ -52,6 +52,32 @@ const RESULT_A: &str = concat!(
     "\n"
 );
 
+/// The parser's own code for this is 2, which here means that `resume` will help.
+#[test]
+fn a_command_line_that_cannot_be_read_exits_3() {
+    for args in [
+        &["run", "--no-such-flag"][..],
+        &["run"],
+        &["resume", "--checkpoint", "ck.db", "--concurrency", "many"],
+        &["no-such-command"],
+        &[],
+    ] {
+        let out = Command::new(forge_bin()).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{args:?}");
+        assert!(!out.stderr.is_empty(), "{args:?} says why");
+        assert!(out.stdout.is_empty(), "{args:?}: a script may read stdout");
+    }
+}
+
+#[test]
+fn asking_for_help_or_the_version_is_no_mistake() {
+    for args in [&["--help"][..], &["run", "--help"], &["--version"]] {
+        let out = Command::new(forge_bin()).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        assert!(!out.stdout.is_empty(), "{args:?}");
+    }
+}
+
 #[test]
 fn verify_exits_0_when_complete_and_2_when_work_remains() {
     let d = tmp("verify");

@@ -11,20 +11,25 @@
 //! TLS is `rustls` (so `https://` engines work and the static-musl build stays
 //! pure-Rust); see the workspace `reqwest` features.
 
+mod budget;
+mod limit;
 mod pace;
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use forge_core::{
-    now_ms, EndpointKind, EngineHint, ForgeError, Item, ItemResponse, ItemResult, ResponseCheck,
-    RetryPolicy, Worker, WorkerSpec,
+    now_ms, EndpointKind, EngineHint, ForgeError, Item, ItemResponse, ItemResult, ModelList,
+    ResponseCheck, RetryPolicy, Worker, WorkerSpec,
 };
 
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Mutex as AsyncMutex;
 
+use budget::Budget;
+pub use budget::Ledger;
+use limit::{Limit, Share};
 use pace::{EngineLoad, Event, Pace, Reading, Sample};
 
 /// Sentinel stored in [`HttpWorker`]'s cached load when the engine's queue depth is
@@ -35,10 +40,6 @@ const LOAD_UNKNOWN: u32 = u32::MAX;
 /// state). Only compiled with the `governor` feature.
 #[cfg(feature = "governor")]
 type WorkerRateLimiter = governor::DefaultDirectRateLimiter;
-
-/// Additive increase: grow the effective in-flight cap by 1 after this many
-/// consecutive successes (gentle, TCP-congestion-control style).
-const AIMD_INCREASE_AFTER: usize = 8;
 
 /// Overall bound on one request. Generous, since batch generations can legitimately run
 /// for minutes; an engine that dies is noticed long before this by other means.
@@ -88,153 +89,6 @@ enum Health {
     Down,
     /// No answer inside [`PROBE_TIMEOUT`].
     Silent,
-}
-
-/// AIMD adaptive in-flight limiter (the §7 backpressure control). Starts at the
-/// declared ceiling and **multiplicatively decreases** on a transient overload
-/// signal (429 / 5xx / timeout), then **additively increases** back toward the
-/// ceiling on a streak of successes — converging on the engine's real throughput
-/// **without hand-tuning**. Bounded to `[floor, ceiling]`, so it never oversubscribes
-/// past the worker's `concurrency_limit`.
-///
-/// Built on a `tokio::Semaphore`: a decrease that can't immediately reclaim in-flight
-/// permits records a `debt` that is paid down as those permits return (a permit owed
-/// to the debt is *forgotten* rather than returned to the pool). Invariant:
-/// `available + in_flight == effective + debt`.
-struct AimdLimit {
-    sem: Arc<Semaphore>,
-    inner: Mutex<AimdInner>,
-    floor: usize,
-}
-
-struct AimdInner {
-    /// Fixed at the declared cap, unless a [`Pace`] moves it.
-    ceiling: usize,
-    /// What congestion cut the cap to, until it has climbed back to the ceiling. Kept
-    /// apart from `effective` because the ceiling can dip below it and return.
-    cut: Option<usize>,
-    /// The lower of the two.
-    effective: usize,
-    debt: usize,
-    streak: usize,
-}
-
-impl AimdLimit {
-    fn new(ceiling: usize) -> Arc<Self> {
-        let ceiling = ceiling.max(1);
-        Arc::new(Self {
-            sem: Arc::new(Semaphore::new(ceiling)),
-            inner: Mutex::new(AimdInner {
-                ceiling,
-                cut: None,
-                effective: ceiling,
-                debt: 0,
-                streak: 0,
-            }),
-            floor: 1,
-        })
-    }
-
-    /// Acquire one in-flight slot, waiting if the effective cap is reached. The
-    /// returned guard pays down `debt` (if any) when it drops.
-    async fn acquire(self: &Arc<Self>) -> Result<AimdPermit, ForgeError> {
-        let permit = Arc::clone(&self.sem)
-            .acquire_owned()
-            .await
-            .map_err(|e| ForgeError::Worker(format!("semaphore closed: {e}")))?;
-        Ok(AimdPermit {
-            limit: Arc::clone(self),
-            permit: Some(permit),
-        })
-    }
-
-    /// Record one request's congestion signal: `true` for a clean 2xx (additive
-    /// increase after a streak), `false` for a transient overload (multiplicative
-    /// decrease). Terminal 4xx / content-validation failures are NOT congestion and
-    /// must not be recorded.
-    fn record(&self, success: bool) {
-        let mut st = self.inner.lock().unwrap();
-        if success {
-            st.streak += 1;
-            if st.streak >= AIMD_INCREASE_AFTER && st.debt == 0 && st.effective < st.ceiling {
-                st.effective += 1;
-                st.cut = (st.effective < st.ceiling).then_some(st.effective);
-                st.streak = 0;
-                self.sem.add_permits(1);
-            }
-        } else {
-            st.streak = 0;
-            if st.effective > self.floor {
-                let target = (st.effective / 2).max(self.floor);
-                st.cut = Some(target);
-                self.shrink(&mut st, target);
-            }
-        }
-    }
-
-    /// Move the ceiling, and the cap with it up to where congestion has cut it. From there
-    /// it climbs as it always does.
-    fn set_ceiling(&self, ceiling: usize) {
-        let mut st = self.inner.lock().unwrap();
-        st.ceiling = ceiling.max(self.floor);
-        let target = st.cut.map_or(st.ceiling, |cut| cut.min(st.ceiling));
-        if target < st.effective {
-            self.shrink(&mut st, target);
-        } else {
-            let more = target - st.effective;
-            st.effective = target;
-            // Permits still owed are let off before new ones are made.
-            let let_off = more.min(st.debt);
-            st.debt -= let_off;
-            self.sem.add_permits(more - let_off);
-        }
-    }
-
-    fn shrink(&self, st: &mut AimdInner, target: usize) {
-        st.debt += st.effective - target;
-        st.effective = target;
-        // Forget as many free permits as we can now; the rest are paid as
-        // in-flight permits return (AimdPermit::drop).
-        while st.debt > 0 {
-            match self.sem.try_acquire() {
-                Ok(p) => {
-                    p.forget();
-                    st.debt -= 1;
-                }
-                Err(_) => break,
-            }
-        }
-    }
-
-    /// The cap in force right now, somewhere in `[floor, ceiling]`.
-    fn effective(&self) -> usize {
-        self.inner.lock().unwrap().effective
-    }
-    #[cfg(test)]
-    fn debt(&self) -> usize {
-        self.inner.lock().unwrap().debt
-    }
-}
-
-/// An in-flight slot from an [`AimdLimit`]. On drop it returns the permit to the
-/// pool — unless there is outstanding `debt`, in which case it is forgotten (paying
-/// the debt) so the multiplicative decrease actually takes effect.
-struct AimdPermit {
-    limit: Arc<AimdLimit>,
-    permit: Option<OwnedSemaphorePermit>,
-}
-
-impl Drop for AimdPermit {
-    fn drop(&mut self) {
-        let mut st = self.limit.inner.lock().unwrap();
-        if st.debt > 0 {
-            st.debt -= 1;
-            if let Some(p) = self.permit.take() {
-                p.forget();
-            }
-        }
-        // else: the OwnedSemaphorePermit drops normally, returning to the pool.
-    }
 }
 
 /// A [`Pace`], and when it was last given a reading and what that saw. Locked for as long
@@ -319,8 +173,9 @@ pub struct HttpWorker {
     spec: WorkerSpec,
     client: reqwest::Client,
     /// AIMD-adaptive in-flight limiter, ceilinged at `spec.concurrency_limit`
-    /// (= the engine's own `max-num-seqs` / `--max-running-requests` / `--parallel`).
-    inflight: Arc<AimdLimit>,
+    /// (= the engine's own `max-num-seqs` / `--max-running-requests` / `--parallel`), and
+    /// this handle's share of it.
+    inflight: Arc<Share>,
     /// Cached readiness; updated by [`Worker::probe`], and cleared the moment a request
     /// finds the endpoint dead. Optimistic at start so a run can begin before the first
     /// probe lands.
@@ -339,11 +194,15 @@ pub struct HttpWorker {
     /// Cached engine queue depth for **load-aware dispatch** (B3); `LOAD_UNKNOWN`
     /// until/unless a probe reads the engine's metric. Lower = less loaded.
     load: Arc<AtomicU32>,
+    /// What `/v1/models` listed when it last answered.
+    models: Arc<RwLock<Option<Arc<ModelList>>>>,
     /// Sets the limiter's ceiling from the engine's queue, when the spec asks for that.
     pace: Option<Arc<tokio::sync::Mutex<Paced>>>,
     wire: Arc<OnWire>,
     /// The engine has refused a request for carrying a `priority`, so none is sent.
     priority_refused: Arc<AtomicBool>,
+    /// What may be sent to it today.
+    budget: Option<Arc<Budget>>,
     /// Optional **global request-rate ceiling** (GCRA). `None` = unlimited. Compiled
     /// only with the `governor` feature; orthogonal to the AIMD concurrency limiter.
     #[cfg(feature = "governor")]
@@ -576,11 +435,13 @@ impl HttpWorker {
     pub fn new(spec: WorkerSpec) -> Result<Self, ForgeError> {
         let client = build_client(&spec)?;
         let pace = Pace::new(&spec);
-        let inflight = AimdLimit::new(match &pace {
+        let inflight = Limit::new(match &pace {
             Some(p) => p.window(),
             None if spec.auto_concurrency => pace::AUTO_UNREAD,
             None => spec.concurrency_limit,
         });
+        let inflight = Arc::new(inflight.share(1));
+        let budget = Budget::of(&spec, Ledger::in_memory());
         // Build the rate limiter from the spec (when the feature is on) before `spec`
         // is moved into the struct.
         #[cfg(feature = "governor")]
@@ -594,9 +455,11 @@ impl HttpWorker {
             alive_at_ms: Arc::new(AtomicI64::new(0)),
             verify: Arc::new(AsyncMutex::new(())),
             load: Arc::new(AtomicU32::new(LOAD_UNKNOWN)),
+            models: Arc::default(),
             pace: pace.map(|pace| Arc::new(tokio::sync::Mutex::new(Paced { pace, last: None }))),
             wire: Arc::default(),
             priority_refused: Arc::default(),
+            budget,
             #[cfg(feature = "governor")]
             rate,
             cooldown_until_ms: Arc::new(AtomicI64::new(0)),
@@ -620,6 +483,13 @@ impl HttpWorker {
         self
     }
 
+    /// Keep what the spec's daily budget has spent in `ledger`, instead of forgetting it with
+    /// the process.
+    pub fn with_ledger(mut self, ledger: Arc<Ledger>) -> Self {
+        self.budget = Budget::of(&self.spec, ledger);
+        self
+    }
+
     /// Require a content check on every 2xx response (defaults to
     /// [`ResponseCheck::Any`], i.e. no check). A failing body is retried and then
     /// dead-lettered instead of being emitted as a (silently bad) result.
@@ -637,10 +507,23 @@ impl HttpWorker {
     /// connection whose driver died with the first, and fail a request the engine never
     /// saw.
     pub fn sibling(&self) -> Result<Self, ForgeError> {
+        self.sibling_with(1)
+    }
+
+    /// [`sibling`](Self::sibling), with `weight` shares of the endpoint. While the handles on
+    /// it have more to send than it takes at once, each gets of its slots what its weight is
+    /// of theirs together, and none is left out for having a small one.
+    pub fn sibling_with(&self, weight: u32) -> Result<Self, ForgeError> {
         Ok(Self {
             client: build_client(&self.spec)?,
+            inflight: Arc::new(self.inflight.limit().share(weight)),
             ..self.clone()
         })
+    }
+
+    /// The endpoint answers, as far as is known. It may have no budget left all the same.
+    fn is_up(&self) -> bool {
+        self.ready.load(Ordering::Relaxed)
     }
 
     /// Test/manual override of the cached readiness flag.
@@ -723,7 +606,7 @@ impl HttpWorker {
     async fn verify(&self) -> Health {
         let failed_ms = now_ms();
         let _one_at_a_time = self.verify.lock().await;
-        if !self.is_ready() {
+        if !self.is_up() {
             return Health::Down;
         }
         if self.alive_at_ms.load(Ordering::Relaxed) >= failed_ms {
@@ -741,6 +624,32 @@ impl HttpWorker {
             }
             Health::Silent if self.note_silence(asked) => Health::Down,
             Health::Silent => Health::Silent,
+        }
+    }
+
+    /// Read which models the endpoint serves. Without an answer the last list stands: an
+    /// engine too busy to give one has not changed models.
+    async fn read_models(&self) {
+        let Ok(resp) = self.get(&self.spec.server_url("/v1/models")).await else {
+            return;
+        };
+        if !resp.status().is_success() {
+            return;
+        }
+        let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
+        let Some(names) = model_ids(&body) else {
+            return;
+        };
+        let list = ModelList {
+            names,
+            // vLLM answers 404 to a name it does not list. SGLang and llama.cpp run what
+            // they have loaded, and a gateway may know more names than it lists.
+            refuses_others: engine_of(&body) == Some(EngineHint::Vllm),
+        };
+        let mut known = self.models.write().unwrap();
+        if known.as_deref() != Some(&list) {
+            tracing::debug!(worker = %self.spec.worker_id, serves = ?list.names, "models read");
+            *known = Some(Arc::new(list));
         }
     }
 
@@ -802,7 +711,7 @@ impl HttpWorker {
         }
         let window = paced.pace.window();
         paced.last = Some((Instant::now(), latest));
-        self.inflight.set_ceiling(window);
+        self.inflight.limit().set_ceiling(window);
         tracing::debug!(worker = %self.spec.worker_id, window, ?reading, "paced");
         if let Some(event) = event {
             self.tell(event, window);
@@ -1088,7 +997,12 @@ impl Worker for HttpWorker {
     }
 
     fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Relaxed)
+        self.is_up() && self.budget.as_ref().is_none_or(|b| b.lasts())
+    }
+
+    fn why_not_ready(&self) -> Option<String> {
+        let budget = self.budget.as_ref()?;
+        (self.is_up() && !budget.lasts()).then(|| budget.why_not())
     }
 
     fn load(&self) -> Option<u32> {
@@ -1098,24 +1012,34 @@ impl Worker for HttpWorker {
         }
     }
 
+    fn models(&self) -> Option<Arc<ModelList>> {
+        self.models.read().unwrap().clone()
+    }
+
     fn window(&self) -> usize {
-        self.inflight.effective()
+        self.inflight.window()
     }
 
     async fn probe(&self) -> bool {
         // Hosted provider APIs expose no health route: assume ready and let real
         // responses (429s/errors → AIMD + cooldown) drive behavior instead. Only one that
         // a request has already found unreachable is asked anything.
-        if self.spec.engine_hint.is_hosted() && self.is_ready() {
+        if self.spec.engine_hint.is_hosted() && self.is_up() {
             self.load.store(LOAD_UNKNOWN, Ordering::Relaxed);
+            // Its list is long and does not change under a job.
+            if self.models().is_none() {
+                self.read_models().await;
+            }
             return true;
         }
         let started = now_ms();
-        let was_ready = self.is_ready();
+        let was_up = self.is_up();
         match self.health().await {
             Health::Up => {
+                // Before it is given work: it may have come back with another model.
+                self.read_models().await;
                 self.mark_up(started);
-                if !was_ready {
+                if !was_up {
                     tracing::info!(worker = %self.spec.worker_id, "worker is up");
                 }
                 // Best-effort load refresh for B3 dispatch bias — strictly a side
@@ -1142,12 +1066,17 @@ impl Worker for HttpWorker {
     }
 
     async fn submit(&self, item: &Item) -> Result<ItemResult, ForgeError> {
+        self.submit_telling(item, &|| ()).await
+    }
+
+    async fn submit_telling(
+        &self,
+        item: &Item,
+        started: &(dyn Fn() + Sync),
+    ) -> Result<ItemResult, ForgeError> {
         // Bound in-flight requests for the whole submit (including backoff waits).
-        let _permit = self
-            .inflight
-            .acquire()
-            .await
-            .map_err(|e| ForgeError::Worker(format!("semaphore closed: {e}")))?;
+        let _permit = self.inflight.acquire().await?;
+        started();
 
         // Provider-advised cooldown, learned from prior responses (Retry-After /
         // x-ratelimit-reset). Waited out once at entry so a `429`/exhausted-budget
@@ -1193,10 +1122,19 @@ impl Worker for HttpWorker {
             // The endpoint went down while this item waited for a slot or backed off.
             // Trying it anyway can only spend the item's retries on a box that cannot
             // answer.
-            if !self.is_ready() {
+            if !self.is_up() {
                 return Err(ForgeError::WorkerUnavailable {
                     reason: last_err,
                     item_sent: attempt > 0,
+                });
+            }
+            // Counted when it is sent and not when it is answered: a request that fails is
+            // still one that the endpoint was sent.
+            if let Some(spent) = self.budget.as_ref().filter(|b| !b.take_one()) {
+                return Err(ForgeError::WorkerUnavailable {
+                    reason: spent.why_not(),
+                    // Nothing that happened to it was the item's doing.
+                    item_sent: false,
                 });
             }
             let sent = Instant::now();
@@ -1240,7 +1178,7 @@ impl Worker for HttpWorker {
                                         item_sent: true,
                                     });
                                 }
-                                self.inflight.record(false);
+                                self.inflight.limit().record(false);
                                 if attempt + 1 < attempts {
                                     tokio::time::sleep(self.retry.backoff(attempt)).await;
                                 }
@@ -1249,6 +1187,27 @@ impl Worker for HttpWorker {
                         };
                         let body: serde_json::Value = serde_json::from_slice(&bytes)
                             .map_err(|e| ForgeError::Worker(format!("decoding response: {e}")))?;
+                        // `usage` is captured free from every response body —
+                        // parsed per the *item's* endpoint shape, so Anthropic
+                        // Messages tokens price identically in `forge cost`.
+                        let usage = match body.get("usage") {
+                            Some(u) => match kind {
+                                EndpointKind::Messages => {
+                                    forge_core::TokenUsage::from_anthropic_usage(u)
+                                }
+                                _ => forge_core::TokenUsage::from_openai_usage(u),
+                            },
+                            // No `usage` object at all. Some engines — llama.cpp's
+                            // native completion route — report token counts at the
+                            // TOP LEVEL of the response instead, so parse the body
+                            // itself rather than defaulting to zero and silently
+                            // zeroing the cost ledger. A body with no counts
+                            // anywhere still yields zeros, exactly as before.
+                            None => forge_core::TokenUsage::from_openai_usage(&body),
+                        };
+                        if let Some(budget) = &self.budget {
+                            budget.used(usage.total_tokens);
+                        }
                         // Opt-in content validation: a structurally-bad 2xx (empty
                         // generation / non-JSON when JSON was required) is a *soft*
                         // failure — fall through to retry like a 5xx rather than emit
@@ -1259,25 +1218,7 @@ impl Worker for HttpWorker {
                             suspect = false;
                         } else {
                             // AIMD: a clean 2xx is the "increase" signal.
-                            self.inflight.record(true);
-                            // `usage` is captured free from every response body —
-                            // parsed per the *item's* endpoint shape, so Anthropic
-                            // Messages tokens price identically in `forge cost`.
-                            let usage = match body.get("usage") {
-                                Some(u) => match kind {
-                                    EndpointKind::Messages => {
-                                        forge_core::TokenUsage::from_anthropic_usage(u)
-                                    }
-                                    _ => forge_core::TokenUsage::from_openai_usage(u),
-                                },
-                                // No `usage` object at all. Some engines — llama.cpp's
-                                // native completion route — report token counts at the
-                                // TOP LEVEL of the response instead, so parse the body
-                                // itself rather than defaulting to zero and silently
-                                // zeroing the cost ledger. A body with no counts
-                                // anywhere still yields zeros, exactly as before.
-                                None => forge_core::TokenUsage::from_openai_usage(&body),
-                            };
+                            self.inflight.limit().record(true);
                             return Ok(ItemResult {
                                 custom_id: item.custom_id.clone(),
                                 response: Some(ItemResponse {
@@ -1288,6 +1229,7 @@ impl Worker for HttpWorker {
                                 error: None,
                                 usage,
                                 worker_id: self.spec.worker_id.clone(),
+                                zone: None,
                                 latency_ms: started.elapsed().as_millis() as u64,
                                 attempt: item.attempts,
                                 completed_at: now_ms(),
@@ -1300,7 +1242,7 @@ impl Worker for HttpWorker {
                         // front of a dead one, so it is worth asking before giving up.
                         suspect = status.is_server_error();
                         // AIMD: 429/5xx is a transient-overload signal → decrease.
-                        self.inflight.record(false);
+                        self.inflight.limit().record(false);
                     } else {
                         // Terminal client error (400/401/403/404/422/…) — never retry.
                         let answer = resp.text().await.unwrap_or_default();
@@ -1340,7 +1282,7 @@ impl Worker for HttpWorker {
                     }
                     suspect = true;
                     // AIMD: a connection/timeout error is also an overload signal.
-                    self.inflight.record(false);
+                    self.inflight.limit().record(false);
                 }
             }
 
@@ -1855,134 +1797,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn aimd_halves_on_failure_then_recovers_on_success() {
-        let l = AimdLimit::new(8);
-        assert_eq!(l.effective(), 8);
-
-        // No permits held → a failure halves 8→4 and the 4 freed permits are
-        // forgotten immediately (debt fully paid).
-        l.record(false);
-        assert_eq!(l.effective(), 4);
-        assert_eq!(l.debt(), 0);
-        assert_eq!(l.sem.available_permits(), 4);
-
-        // Another failure: 4→2.
-        l.record(false);
-        assert_eq!(l.effective(), 2);
-        assert_eq!(l.sem.available_permits(), 2);
-
-        // Successes additively increase, one step per AIMD_INCREASE_AFTER.
-        for _ in 0..AIMD_INCREASE_AFTER {
-            l.record(true);
-        }
-        assert_eq!(l.effective(), 3);
-        assert_eq!(l.sem.available_permits(), 3);
-
-        // Never grows past the ceiling.
-        for _ in 0..(AIMD_INCREASE_AFTER * 100) {
-            l.record(true);
-        }
-        assert_eq!(l.effective(), 8);
-        assert_eq!(l.sem.available_permits(), 8);
-    }
-
-    #[tokio::test]
-    async fn aimd_debt_is_paid_as_in_flight_permits_return() {
-        let l = AimdLimit::new(4);
-        // Hold all 4 permits in flight.
-        let held: Vec<_> = [
-            l.acquire().await.unwrap(),
-            l.acquire().await.unwrap(),
-            l.acquire().await.unwrap(),
-            l.acquire().await.unwrap(),
-        ]
-        .into();
-        assert_eq!(l.sem.available_permits(), 0);
-
-        // A failure halves 4→2, but nothing is free to forget yet → debt 2.
-        l.record(false);
-        assert_eq!(l.effective(), 2);
-        assert_eq!(l.debt(), 2);
-        assert_eq!(l.sem.available_permits(), 0);
-
-        // Drop two in-flight permits → they pay the debt (forgotten, not returned).
-        let mut held = held;
-        held.pop();
-        held.pop();
-        assert_eq!(l.debt(), 0);
-        assert_eq!(l.sem.available_permits(), 0);
-
-        // The remaining two return normally → available climbs to the new cap of 2.
-        held.clear();
-        assert_eq!(l.sem.available_permits(), 2);
-        assert_eq!(l.effective(), 2);
-    }
-
-    #[tokio::test]
-    async fn a_moved_ceiling_takes_the_cap_with_it() {
-        let l = AimdLimit::new(4);
-        l.set_ceiling(6);
-        assert_eq!((l.effective(), l.sem.available_permits()), (6, 6));
-        l.set_ceiling(1);
-        assert_eq!((l.effective(), l.sem.available_permits()), (1, 1));
-        l.set_ceiling(3);
-        assert_eq!((l.effective(), l.sem.available_permits()), (3, 3));
-    }
-
-    #[tokio::test]
-    async fn a_ceiling_that_returns_lets_off_the_permits_still_owed() {
-        let l = AimdLimit::new(4);
-        let mut held = Vec::new();
-        for _ in 0..4 {
-            held.push(l.acquire().await.unwrap());
-        }
-        l.set_ceiling(1);
-        assert_eq!(
-            (l.effective(), l.debt()),
-            (1, 3),
-            "nothing was free to take"
-        );
-        l.set_ceiling(3);
-        assert_eq!((l.effective(), l.debt()), (3, 1));
-        held.clear();
-        assert_eq!((l.debt(), l.sem.available_permits()), (0, 3));
-    }
-
-    #[tokio::test]
-    async fn a_cap_cut_by_congestion_does_not_jump_with_the_ceiling() {
-        let l = AimdLimit::new(8);
-        l.record(false);
-        l.set_ceiling(16);
-        assert_eq!(l.effective(), 4, "the engine said no at 8");
-        for _ in 0..(AIMD_INCREASE_AFTER * 100) {
-            l.record(true);
-        }
-        assert_eq!((l.effective(), l.sem.available_permits()), (16, 16));
-    }
-
-    #[tokio::test]
-    async fn a_cut_is_remembered_while_the_ceiling_is_below_it() {
-        let l = AimdLimit::new(64);
-        l.record(false);
-        l.set_ceiling(1);
-        l.record(false); // nothing left to cut, so nothing learned about 32
-        for (ceiling, cap) in [(1, 1), (8, 8), (64, 32)] {
-            l.set_ceiling(ceiling);
-            assert_eq!((l.effective(), l.sem.available_permits()), (cap, cap));
-        }
-        for _ in 0..(AIMD_INCREASE_AFTER * 100) {
-            l.record(true);
-        }
-        assert_eq!(l.effective(), 64);
-        l.set_ceiling(80);
-        assert_eq!(
-            l.effective(),
-            80,
-            "climbed back, so nothing is cut any more"
-        );
-    }
-
-    #[tokio::test]
     async fn validation_uses_item_endpoint_not_worker_default() {
         // A Chat-default worker handling an embeddings item (per-line url) must
         // validate it as an embedding — not look for chat `choices`.
@@ -2019,6 +1833,62 @@ mod tests {
         let r = w.submit(&item()).await.unwrap();
         assert!(r.is_success());
         assert_eq!(r.usage.total_tokens, 7);
+    }
+
+    // ── daily budgets ──
+
+    fn budgeted(base: &str, limits: impl Fn(WorkerSpec) -> WorkerSpec) -> HttpWorker {
+        let spec = limits(WorkerSpec::new("w0", base, EndpointKind::Chat));
+        HttpWorker::new(spec).unwrap().with_retry(RetryPolicy {
+            max_attempts: 5,
+            base: Duration::from_millis(1),
+            cap: Duration::from_millis(2),
+        })
+    }
+
+    async fn answers(status: u16, tokens: u64) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"total_tokens": tokens}
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// The batches of a server share the endpoint, and its budget. What it does not cover
+    /// goes back to the queue: it is neither sent nor failed.
+    #[tokio::test]
+    async fn a_worker_whose_budget_is_spent_takes_no_more() {
+        let server = answers(200, 60).await;
+        for (w, sent) in [
+            (budgeted(&server.uri(), |s| s.daily_requests(2)), 2),
+            (budgeted(&server.uri(), |s| s.daily_tokens(100)), 4),
+        ] {
+            let other = w.sibling().unwrap();
+            assert!(w.submit(&item()).await.is_ok());
+            assert!(w.is_ready() && w.why_not_ready().is_none());
+            assert!(other.submit(&item()).await.is_ok());
+            assert!(!w.is_ready() && !other.is_ready());
+            assert!(w.why_not_ready().unwrap().contains("00:00 UTC"));
+            let refused = w.submit(&item()).await.unwrap_err();
+            let ForgeError::WorkerUnavailable { item_sent, .. } = refused else {
+                panic!("{refused}");
+            };
+            assert!(!item_sent);
+            assert_eq!(server.received_requests().await.unwrap().len(), sent);
+        }
+    }
+
+    #[tokio::test]
+    async fn each_retry_counts_as_a_request() {
+        let server = answers(500, 0).await;
+        let w = budgeted(&server.uri(), |s| s.daily_requests(3));
+        let refused = w.submit(&item()).await.unwrap_err();
+        assert!(matches!(refused, ForgeError::WorkerUnavailable { .. }));
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
     }
 
     // ── B3 load-aware dispatch ──
@@ -2202,6 +2072,70 @@ vllm:num_requests_waiting_by_reason{model_name=\"x\",reason=\"capacity\"} 100.0
         assert_eq!(w.load(), None);
     }
 
+    async fn listing(server: &MockServer, owned_by: &str, ids: &[&str]) {
+        let data: Vec<_> = (ids.iter())
+            .map(|id| json!({"id": id, "owned_by": owned_by}))
+            .collect();
+        Mock::given(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": data})))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_probe_reads_the_models_and_keeps_them_when_there_is_no_answer() {
+        let server = MockServer::start().await;
+        Mock::given(path("/health"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let w = worker(&server.uri());
+        w.probe().await;
+        assert_eq!(w.models(), None, "it has no such route");
+
+        let listed = {
+            listing(&server, "vllm", &["base", "lora"]).await;
+            w.probe().await;
+            w.models().unwrap()
+        };
+        assert_eq!(listed.names, ["base", "lora"]);
+        assert!(listed.refuses_others, "as vLLM does");
+        w.probe().await;
+        assert!(
+            Arc::ptr_eq(&listed, &w.models().unwrap()),
+            "the dispatcher compares addresses"
+        );
+
+        server.reset().await;
+        w.probe().await;
+        assert!(Arc::ptr_eq(&listed, &w.models().unwrap()));
+
+        // Another engine is behind the address now.
+        listing(&server, "sglang", &["other"]).await;
+        Mock::given(path("/health"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        w.probe().await;
+        let listed = w.models().unwrap();
+        assert_eq!(listed.names, ["other"]);
+        assert!(!listed.refuses_others, "SGLang runs what it has");
+    }
+
+    #[tokio::test]
+    async fn a_hosted_api_is_asked_for_its_models_until_it_answers() {
+        let server = MockServer::start().await;
+        let w = worker_hint(&server.uri(), EngineHint::OpenAiApi);
+        assert!(w.probe().await);
+        assert_eq!(w.models(), None);
+        listing(&server, "someone", &["big"]).await;
+        for _ in 0..3 {
+            assert!(w.probe().await);
+        }
+        assert_eq!(w.models().unwrap().names, ["big"]);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
     #[tokio::test]
     async fn router_hint_never_fetches_load() {
         // A router self-balances → no metrics_path → probe never reads a load.
@@ -2335,7 +2269,7 @@ vllm:num_requests_waiting_by_reason{model_name=\"x\",reason=\"capacity\"} 100.0
         let way_back = |refused: bool| {
             let spec = WorkerSpec::new("w0", "http://gpu", EndpointKind::Chat);
             let mut pace = Pace::new(&spec.concurrency(64).yield_floor(4)).unwrap();
-            let limit = AimdLimit::new(64);
+            let limit = Limit::new(64);
             let look = |pace: &mut Pace, others: u32| {
                 let own = limit.effective();
                 let engine = EngineLoad {
@@ -2547,8 +2481,9 @@ vllm:num_requests_waiting_by_reason{model_name=\"x\",reason=\"capacity\"} 100.0
         for _ in 0..3 {
             assert!(w.submit(&item()).await.unwrap().is_success());
         }
-        assert_eq!(w.inflight.effective(), 4, "AIMD untouched by the rate gate");
-        assert_eq!(w.inflight.debt(), 0);
+        let limit = w.inflight.limit();
+        assert_eq!(limit.effective(), 4, "AIMD untouched by the rate gate");
+        assert_eq!(limit.free(), 4);
     }
 }
 
