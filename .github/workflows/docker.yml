@@ -46,9 +46,11 @@ jobs:
           - arch: amd64
             platform: linux/amd64
             runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
           - arch: arm64
             platform: linux/arm64
             runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.runner }}
     environment: cicd
     steps:
@@ -63,6 +65,16 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
+      # What the image reports as its commit in the startup log and on /v1/health. A
+      # release is a sync commit, whose message names the commit it was made from. The
+      # release's binaries and its notes name that one too, so the image must not name
+      # another. Any other commit is its own.
+      - name: Find the commit to record
+        id: commit
+        run: |
+          sha="$(git log -1 --format=%s | sed -nE 's/^sync: mirror from monorepo @ ([0-9a-f]{7,40})( .*)?$/\1/p')"
+          echo "sha=${sha:-${GITHUB_SHA::9}}" >> "$GITHUB_OUTPUT"
+
       # Push by digest only — the merge job below owns the human-readable tags.
       - name: Build + push forge (${{ matrix.platform }}, native)
         id: build
@@ -71,6 +83,9 @@ jobs:
           context: .
           file: ./Dockerfile
           platforms: ${{ matrix.platform }}
+          build-args: |
+            FORGE_GIT_SHA=${{ steps.commit.outputs.sha }}
+            FORGE_TARGET=${{ matrix.target }}
           outputs: type=image,name=docker.io/mancube/forge,push-by-digest=true,name-canonical=true,push=true
           provenance: false
           cache-from: type=gha,scope=docker-forge-${{ matrix.arch }}
