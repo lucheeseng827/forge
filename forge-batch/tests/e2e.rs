@@ -2073,11 +2073,17 @@ async fn aged(name: &str, n: usize, age: i64) -> (std::path::PathBuf, String, u6
     let lines: Vec<String> = (0..n).map(|i| input_line(&format!("r{i}"))).collect();
     let input = upload(&client, &base, lines.join("\n")).await;
     let id = create(&client, &base, &input).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let batch = dir.join("batches").join(&id);
+    let results = || std::fs::read_to_string(batch.join("out.jsonl")).unwrap_or_default();
+    // Some of it done, however slow the machine is, and never all of it.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while results().lines().count() < 2 {
+        assert!(Instant::now() < deadline, "no results");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     server.shutdown();
 
-    let batch = dir.join("batches").join(&id);
-    let had = std::fs::read_to_string(batch.join("out.jsonl")).unwrap_or_default();
+    let had = results();
     let path = batch.join("batch.json");
     let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(record["status"], "in_progress");

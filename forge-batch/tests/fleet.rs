@@ -319,23 +319,32 @@ async fn until(what: &str, f: impl Fn() -> bool) {
 
 /// A long batch has the engine to itself, until one that is urgent comes. That one is not
 /// asked to wait for the other's end.
+///
+/// Counted at the engine, from the urgent one's first request to its last: how long it takes
+/// to start, and to be seen to have ended, is up to how busy the machine is. So is whether
+/// its next item is there when a slot comes free, which is why requests are not short here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_urgent_batch_goes_ahead_of_one_that_is_running() {
-    let e = Engine::start(20).await;
+    let e = Engine::start(100).await;
     let server = serve("priority", &e, 2, Duration::from_secs(5));
     let with = |priority: &str| json!({ "forge_priority": priority });
-    let long = submit_with(&server, "m", 400, with("low")).await;
-    let long = long["id"].as_str().unwrap();
-    let done = |b: &Value| b["request_counts"]["completed"].as_u64().unwrap();
-    until("the long one to run", || e.served() >= 10).await;
-    let urgent = submit_with(&server, "m", 100, with("high")).await;
-    let before = done(&get(&server, long).await);
+    let long = submit_with(&server, "long", 300, with("low")).await;
+    until("the long one to run", || e.served() >= 4).await;
+    let urgent = submit_with(&server, "urgent", 30, with("high")).await;
     let urgent = finished(&server, urgent["id"].as_str().unwrap()).await;
-    let meanwhile = done(&get(&server, long).await) - before;
-    assert_all_done(&urgent, 100);
-    // Half, if they had the same share.
-    assert!(meanwhile <= 30, "{meanwhile} of the other, meanwhile");
-    assert_all_done(&finished(&server, long).await, 400);
+    assert_all_done(&urgent, 30);
+
+    let asked = e.state.asked_for.lock().unwrap().clone();
+    let is_urgent = |model: &String| model == "urgent";
+    let first = asked.iter().position(is_urgent).unwrap();
+    let last = asked.iter().rposition(is_urgent).unwrap();
+    assert!(last + 1 < asked.len(), "the long one was still there");
+    let others = last + 1 - first - 30;
+    // As many as the urgent one's 30, if they had the same share.
+    assert!(others <= 10, "{others} of the other, meanwhile: {asked:?}");
+
+    e.state.delay_ms.store(0, Ordering::SeqCst);
+    assert_all_done(&finished(&server, long["id"].as_str().unwrap()).await, 300);
     server.shutdown();
 }
 

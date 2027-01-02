@@ -9,7 +9,7 @@
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,6 +26,8 @@ pub struct EngineState {
     pub served: AtomicUsize,
     /// Completion requests received, answered or not.
     pub requests: AtomicUsize,
+    /// The model that each of them named, in the order they came.
+    pub asked_for: Mutex<Vec<String>>,
     /// Completions in the engine now, waiting ones included.
     pub inflight: AtomicUsize,
     /// Those of them waiting for a slot. Only with [`Engine::with_slots`].
@@ -210,6 +212,12 @@ async fn serve(mut sock: TcpStream, st: Arc<EngineState>) {
             (404, r#"{"error":{"message":"no such model"}}"#.to_string())
         } else {
             st.requests.fetch_add(1, Ordering::SeqCst);
+            let model = body
+                .split(r#""model":""#)
+                .nth(1)
+                .and_then(|m| m.split('"').next());
+            let model = model.unwrap_or_default().to_string();
+            st.asked_for.lock().unwrap().push(model);
             let downtime = st.poison_downtime_ms.load(Ordering::SeqCst);
             if downtime > 0 && body.contains("poison") {
                 st.sick.store(true, Ordering::SeqCst);
